@@ -82,6 +82,28 @@ class _TokenStore:
             pass
         self._mem.pop(key, None)
 
+    def acquire_lock(self, key: str, timeout: int = 15) -> bool:
+        """Lấy Redis lock phân tán tránh race condition giữa các worker."""
+        try:
+            return bool(self._redis().set(key, "1", nx=True, ex=timeout))
+        except Exception:
+            pass
+        try:
+            return bool(_django_cache.add(key, "1", timeout=timeout))
+        except Exception:
+            return True
+
+    def release_lock(self, key: str):
+        """Giải phóng Redis lock."""
+        try:
+            self._redis().delete(key)
+        except Exception:
+            pass
+        try:
+            _django_cache.delete(key)
+        except Exception:
+            pass
+
 
 cache = _TokenStore()
 
@@ -176,57 +198,115 @@ def get_access_token(account, otp: str = None, transaction_id: str = None) -> st
     cache.set(ACCESS_TOKEN_CACHE_KEY.format(consumer_id=cid), access_token, timeout=ttl)
     cache.set(WRITER_TOKEN_CACHE_KEY.format(consumer_id=cid), access_token, timeout=ttl)
     if refresh_token:
-        cache.set(REFRESH_TOKEN_CACHE_KEY.format(consumer_id=cid), refresh_token, timeout=ttl * 7)
+        # RefreshToken lưu cố định 7 ngày theo chuẩn SSI thay vì gắn với ttl ngắn của AccessToken
+        cache.set(REFRESH_TOKEN_CACHE_KEY.format(consumer_id=cid), refresh_token, timeout=86400 * 7)
+    cache.set(f"ssi:token_refreshed_at:{cid}", time.time(), timeout=86400)
 
     cache.delete(f"ssi:tx_id:{cid}")
     logger.info("Đã lưu SSI AccessToken thành công cho apiKey %s (TTL: %ss)", cid[:8], ttl)
     return access_token
 
 
-def refresh_access_token(account) -> str:
-    """Làm mới AccessToken bằng RefreshToken (/api/v3/auth/refresh) với lock tránh race condition."""
+def refresh_access_token(account, old_token: str = None) -> str:
+    """Làm mới AccessToken bằng RefreshToken (/api/v3/auth/refresh).
+    
+    Hỗ trợ Redis Distributed Lock + Thread Lock chống race condition giữa các luồng
+    và các tiến trình Celery.
+    Bảo vệ RefreshToken: không xóa token khi gặp lỗi mạng tạm thời hoặc HTTP 403/429/5xx.
+    """
     cid = account.ssi_consumer_id
+    lock_key = f"ssi:lock:refresh:{cid}"
+
+    acquired = False
+    start_time = time.time()
+
     with _lock:
-        # Double check: nếu một luồng khác vừa refresh thành công trong lúc chờ lock
-        cached_token = cache.get(ACCESS_TOKEN_CACHE_KEY.format(consumer_id=cid))
-        refresh_token = cache.get(REFRESH_TOKEN_CACHE_KEY.format(consumer_id=cid))
-        if not refresh_token:
-            if cached_token:
-                return cached_token
-            raise SSIAuthError("Không có RefreshToken để làm mới phiên SSI")
+        # Chờ tối đa 8s nếu có tiến trình khác đang refresh
+        while not acquired and (time.time() - start_time) < 8:
+            acquired = cache.acquire_lock(lock_key, timeout=15)
+            if not acquired:
+                time.sleep(0.3)
+                current_token = cache.get(ACCESS_TOKEN_CACHE_KEY.format(consumer_id=cid))
+                if current_token and (old_token is None or current_token != old_token):
+                    logger.info("Token SSI %s đã được tiến trình khác làm mới thành công", cid[:8])
+                    return current_token
 
-        url = f"{SSI_BASE_URL}{ENDPOINT_AUTH_REFRESH}"
-        body = {"refreshToken": refresh_token}
-        headers = {"Content-Type": "application/json"}
-        res = requests.post(url, json=body, headers=headers, timeout=10)
-        data = res.json()
-        if res.status_code != 200:
-            logger.warning("Refresh token SSI thất bại: %s", data)
-            cache.delete(REFRESH_TOKEN_CACHE_KEY.format(consumer_id=cid))
-            raise SSIAuthError("Phiên SSI đã hết hạn, cần xác thực OTP mới")
+        try:
+            # Double check sau khi đã có lock
+            current_token = cache.get(ACCESS_TOKEN_CACHE_KEY.format(consumer_id=cid))
+            if current_token:
+                if old_token and current_token != old_token:
+                    logger.info("Token SSI %s đã được làm mới trong lúc chờ lock", cid[:8])
+                    return current_token
+                last_refreshed = cache.get(f"ssi:token_refreshed_at:{cid}")
+                if last_refreshed:
+                    try:
+                        if time.time() - float(last_refreshed) < 15:
+                            return current_token
+                    except Exception:
+                        pass
 
-        payload = data.get("data") if isinstance(data.get("data"), dict) else data
-        access_token = payload.get("accessToken")
-        new_refresh = payload.get("refreshToken")
-        expires_at = payload.get("expiresAt")
+            refresh_token = cache.get(REFRESH_TOKEN_CACHE_KEY.format(consumer_id=cid))
+            if not refresh_token:
+                if current_token:
+                    return current_token
+                raise SSIAuthError("Không có RefreshToken để làm mới phiên SSI")
 
-        ttl = TOKEN_CACHE_TTL
-        if expires_at:
+            url = f"{SSI_BASE_URL}{ENDPOINT_AUTH_REFRESH}"
+            body = {"refreshToken": refresh_token}
+            headers = {"Content-Type": "application/json"}
+
             try:
-                exp_ts = float(expires_at) / 1000.0 if float(expires_at) > 1e11 else float(expires_at)
-                diff = int(exp_ts - time.time())
-                if diff > 60:
-                    ttl = diff
+                res = requests.post(url, json=body, headers=headers, timeout=12)
+            except (requests.exceptions.RequestException, Exception) as e:
+                # Lỗi mạng tạm thời hoặc timeout: TUYỆT ĐỐI KHÔNG xóa RefreshToken!
+                logger.warning("Refresh token SSI gặp lỗi mạng/timeout (%s): %s. Giữ nguyên RefreshToken.", cid[:8], e)
+                raise SSIAuthError(f"Lỗi kết nối khi làm mới token SSI: {e}")
+
+            try:
+                data = res.json()
             except Exception:
-                pass
+                data = {"status": res.status_code, "text": res.text}
 
-        if access_token:
-            cache.set(ACCESS_TOKEN_CACHE_KEY.format(consumer_id=cid), access_token, timeout=ttl)
-            cache.set(WRITER_TOKEN_CACHE_KEY.format(consumer_id=cid), access_token, timeout=ttl)
-        if new_refresh:
-            cache.set(REFRESH_TOKEN_CACHE_KEY.format(consumer_id=cid), new_refresh, timeout=ttl * 7)
+            if res.status_code != 200:
+                logger.warning("Refresh token SSI thất bại HTTP %s: %s", res.status_code, data)
+                # Nếu là lỗi tạm thời (429 Rate limit, 5xx server bận, 403 WAF): KHÔNG XÓA RefreshToken!
+                if res.status_code in (429, 500, 502, 503, 504, 403):
+                    raise SSIAuthError(f"Máy chủ SSI tạm thời gián đoạn ({res.status_code}), giữ nguyên phiên để thử lại sau")
 
-        return access_token
+                # Chỉ xóa khi SSI xác nhận mã lỗi liên quan đến token không hợp lệ / hết hạn thật sự
+                cache.delete(REFRESH_TOKEN_CACHE_KEY.format(consumer_id=cid))
+                cache.delete(ACCESS_TOKEN_CACHE_KEY.format(consumer_id=cid))
+                cache.delete(WRITER_TOKEN_CACHE_KEY.format(consumer_id=cid))
+                raise SSIAuthError("Phiên SSI đã hết hạn, cần xác thực OTP mới")
+
+            payload = data.get("data") if isinstance(data.get("data"), dict) else data
+            access_token = payload.get("accessToken")
+            new_refresh = payload.get("refreshToken")
+            expires_at = payload.get("expiresAt")
+
+            ttl = TOKEN_CACHE_TTL
+            if expires_at:
+                try:
+                    exp_ts = float(expires_at) / 1000.0 if float(expires_at) > 1e11 else float(expires_at)
+                    diff = int(exp_ts - time.time())
+                    if diff > 60:
+                        ttl = diff
+                except Exception:
+                    pass
+
+            if access_token:
+                cache.set(ACCESS_TOKEN_CACHE_KEY.format(consumer_id=cid), access_token, timeout=ttl)
+                cache.set(WRITER_TOKEN_CACHE_KEY.format(consumer_id=cid), access_token, timeout=ttl)
+            if new_refresh:
+                cache.set(REFRESH_TOKEN_CACHE_KEY.format(consumer_id=cid), new_refresh, timeout=86400 * 7)
+            cache.set(f"ssi:token_refreshed_at:{cid}", time.time(), timeout=86400)
+
+            logger.info("Đã làm mới SSI AccessToken thành công cho %s (TTL: %ss)", cid[:8], ttl)
+            return access_token
+
+        finally:
+            cache.release_lock(lock_key)
 
 
 def verify_code(account, code=None) -> str:
@@ -261,11 +341,19 @@ def ensure_writer(account):
 
 
 def clear_writer_token(account):
-    """Xóa token trong cache (dùng khi đăng xuất / hết ngày)."""
+    """Xóa token trong cache (dùng khi đăng xuất / hết ngày / refresh token thực sự bị hủy)."""
     cid = account.ssi_consumer_id
     cache.delete(ACCESS_TOKEN_CACHE_KEY.format(consumer_id=cid))
     cache.delete(WRITER_TOKEN_CACHE_KEY.format(consumer_id=cid))
     cache.delete(REFRESH_TOKEN_CACHE_KEY.format(consumer_id=cid))
+    cache.delete(f"ssi:token_refreshed_at:{cid}")
+
+
+def clear_access_token_only(account):
+    """Chỉ xóa AccessToken để kích hoạt luồng refresh lại, tuyệt đối giữ nguyên RefreshToken."""
+    cid = account.ssi_consumer_id
+    cache.delete(ACCESS_TOKEN_CACHE_KEY.format(consumer_id=cid))
+    cache.delete(WRITER_TOKEN_CACHE_KEY.format(consumer_id=cid))
 
 
 def get_device_id() -> str:
@@ -315,20 +403,21 @@ def send_request(account, method: str, path: str, params: dict = None,
             # Nếu token hết hạn (401), thử refresh token và thử lại 1 lần
             if res.status_code == 401:
                 if attempt < retries:
-                    logger.warning("SSI 401 Unauthorized, thử làm mới token...")
+                    logger.warning("SSI 401 Unauthorized tại %s, thử làm mới token...", path)
                     try:
-                        token = refresh_access_token(account)
+                        token = refresh_access_token(account, old_token=token)
                     except Exception as e:
-                        clear_writer_token(account)
-                        raise SSIAuthError(f"Phiên SSI đã hết hạn, cần xác thực OTP mới: {e}")
+                        # Chỉ xóa AccessToken để chu kỳ sau tiếp tục thử refresh, KHÔNG xóa RefreshToken
+                        clear_access_token_only(account)
+                        raise SSIAuthError(f"Phiên SSI đã hết hạn hoặc không thể làm mới: {e}")
                     headers["Authorization"] = f"Bearer {token}"
                     if need_signature:
                         sig = sign_payload_hex(payload_str, account.ssi_private_key_path)
                         headers["X-Signature"] = sig
                     continue
                 else:
-                    clear_writer_token(account)
-                    raise SSIAuthError("Phiên SSI đã hết hạn, cần xác thực OTP mới")
+                    clear_access_token_only(account)
+                    raise SSIAuthError("Phiên SSI yêu cầu xác thực lại")
 
             try:
                 data = res.json()
@@ -339,7 +428,7 @@ def send_request(account, method: str, path: str, params: dict = None,
             if res.status_code != 200:
                 logger.error("SSI API %s %s trả về mã HTTP %s: %s", method, path, res.status_code, data)
                 if res.status_code == 401:
-                    clear_writer_token(account)
+                    clear_access_token_only(account)
                     raise SSIAuthError(f"Phiên SSI đã hết hạn: {data}")
                 if isinstance(data, dict):
                     data.setdefault("status", res.status_code)

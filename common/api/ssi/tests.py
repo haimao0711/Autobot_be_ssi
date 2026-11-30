@@ -70,6 +70,54 @@ class SSIClientTest(TestCase):
             self.assertEqual(token, "new_jwt_token")
             self.assertTrue(mock_cache_set.called)
 
+    @patch("requests.post")
+    def test_refresh_token_retains_on_network_error(self, mock_post):
+        mock_post.side_effect = Exception("Connection timed out")
+        with patch.object(ssi_client.cache, "get", side_effect=lambda k: "existing_refresh" if "refresh" in k else None):
+            with patch.object(ssi_client.cache, "delete") as mock_delete:
+                with self.assertRaises(ssi_client.SSIAuthError):
+                    ssi_client.refresh_access_token(ACCOUNT)
+                # Đảm bảo không xóa refresh token khi lỗi mạng
+                for call_arg in mock_delete.call_args_list:
+                    self.assertNotIn("refresh-token", call_arg[0][0])
+
+    @patch("requests.post")
+    def test_refresh_token_retains_on_429_or_403(self, mock_post):
+        for status_code in (403, 429, 500, 502):
+            mock_resp = MagicMock()
+            mock_resp.status_code = status_code
+            mock_resp.json.return_value = {"status": status_code, "message": "Temporarily unavailable"}
+            mock_post.return_value = mock_resp
+
+            with patch.object(ssi_client.cache, "get", side_effect=lambda k: "existing_refresh" if "refresh" in k else None):
+                with patch.object(ssi_client.cache, "delete") as mock_delete:
+                    with self.assertRaises(ssi_client.SSIAuthError):
+                        ssi_client.refresh_access_token(ACCOUNT)
+                    for call_arg in mock_delete.call_args_list:
+                        self.assertNotIn("refresh-token", call_arg[0][0])
+
+    @patch("requests.post")
+    def test_refresh_token_deleted_only_on_400_or_401(self, mock_post):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 401
+        mock_resp.json.return_value = {"status": 401, "message": "Invalid refresh token"}
+        mock_post.return_value = mock_resp
+
+        with patch.object(ssi_client.cache, "get", side_effect=lambda k: "bad_refresh" if "refresh" in k else None):
+            with patch.object(ssi_client.cache, "delete") as mock_delete:
+                with self.assertRaises(ssi_client.SSIAuthError):
+                    ssi_client.refresh_access_token(ACCOUNT)
+                deleted_keys = [c[0][0] for c in mock_delete.call_args_list]
+                self.assertTrue(any("refresh-token" in k for k in deleted_keys))
+
+    def test_double_check_returns_new_token_without_api_call(self):
+        # Khi luồng khác đã cập nhật access token mới, không gọi post mà return ngay
+        with patch.object(ssi_client.cache, "get", return_value="refreshed_by_other_thread"):
+            with patch("requests.post") as mock_post:
+                token = ssi_client.refresh_access_token(ACCOUNT, old_token="old_expired_token")
+                self.assertEqual(token, "refreshed_by_other_thread")
+                mock_post.assert_not_called()
+
 
 class SSIHandlerTest(TestCase):
     def setUp(self):

@@ -123,10 +123,12 @@ class AuthencationStockExchagesView(APIView):
             # Kiểm tra xem phiên hiện tại có còn hoạt động thực tế trên SSI không
             is_alive = False
             try:
-                test_token = ssi_client.cache.get(ssi_client.ACCESS_TOKEN_CACHE_KEY.format(consumer_id=vps_account.ssi_consumer_id))
-                if test_token:
+                # Tự động refresh token nếu AccessToken đã hết hạn nhưng RefreshToken còn hạn
+                token = ssi_client.ensure_token(vps_account)
+                if token:
                     is_alive, _ = validate_session(account_name, account_num, url, 'ssi', '')
-            except Exception:
+            except Exception as e:
+                logger.info("Kiểm tra session SSI chưa thành công: %s", e)
                 is_alive = False
 
             if is_alive:
@@ -137,8 +139,11 @@ class AuthencationStockExchagesView(APIView):
                 user.save()
                 return Response({"data": result}, status=HTTP_200_OK)
 
-            # Phiên đã hết hạn hoặc chưa đăng nhập: Xóa sạch token cũ
-            ssi_client.clear_writer_token(vps_account)
+            # Chỉ xóa token khi thực sự không còn RefreshToken trong cache
+            # (Tránh xóa nhầm RefreshToken khi gặp lỗi mạng tạm thời hoặc gián đoạn API)
+            refresh_token = ssi_client.cache.get(ssi_client.REFRESH_TOKEN_CACHE_KEY.format(consumer_id=vps_account.ssi_consumer_id))
+            if not refresh_token:
+                ssi_client.clear_writer_token(vps_account)
 
             # Gửi yêu cầu OTP tới SSI (nếu là tài khoản 2FA SMS hoặc push notification iBoard)
             otp_sent = False

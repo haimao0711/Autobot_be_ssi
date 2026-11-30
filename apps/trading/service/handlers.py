@@ -3337,9 +3337,13 @@ def trading(user: User, vps_account: Account, symbol: str) -> None:
     # 0. Kiểm tra Session trước khi lấy số dư
     is_valid_session, session_result = validate_session(account_name, account_num, request_url, session_id, '')
     if not is_valid_session:
-        logger.error(f"[{user.username}] Session không hợp lệ khi chạy job trading tổng quát.")
-        send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ **Thông báo**: Session SSI đã hết hạn. Bot không thể kiểm tra số dư và thực hiện trading tự động.")
-        send_message_telegram(user, MessageTypeEnum.ACT, f"⚠️ **Thông báo**: Session SSI đã hết hạn. Bot không thể kiểm tra số dư và thực hiện trading tự động.")
+        logger.error(f"[{user.username}] Kiểm tra session SSI không thành công: {session_result}")
+        if isinstance(session_result, dict) and session_result.get("auth_error"):
+            send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ **Thông báo**: Session SSI đã hết hạn. Bot không thể kiểm tra số dư và thực hiện trading tự động. Vui lòng nhập OTP để tiếp tục.")
+            send_message_telegram(user, MessageTypeEnum.ACT, f"⚠️ **Thông báo**: Session SSI đã hết hạn. Bot không thể kiểm tra số dư và thực hiện trading tự động. Vui lòng nhập OTP để tiếp tục.")
+        else:
+            err_msg = session_result.get("error") if isinstance(session_result, dict) else "Timeout"
+            logger.warning(f"[{user.username}] Lấy số dư hoặc kết nối SSI tạm thời gián đoạn ({err_msg}). Bot sẽ tự thử lại ở chu kỳ tiếp theo.")
         return
         
     current_total_market_value = session_result.get("total_market_value", 0)

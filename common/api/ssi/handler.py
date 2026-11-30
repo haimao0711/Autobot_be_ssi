@@ -964,17 +964,18 @@ def validate_session(user_account, trade_account, url, session, asp_net_session,
     account = ssi_client.get_account(user_account, trade_account)
     if account is None:
         logger.error("SSI validate_session: không tìm thấy tài khoản %s", trade_account or user_account)
-        return False, {}
+        return False, {"error": "Không tìm thấy tài khoản SSI"}
 
     try:
         ssi_client.ensure_token(account)
     except SSIAuthError as e:
         logger.error("SSI auth lỗi: %s", e)
-        return False, {}
-    except Exception:
-        return False, {}
+        return False, {"auth_error": True, "error": str(e)}
+    except Exception as e:
+        return False, {"error": str(e)}
 
     cash = None
+    last_err = None
     for attempt in range(retries + 1):
         try:
             cash = _get_cash(account)
@@ -982,13 +983,14 @@ def validate_session(user_account, trade_account, url, session, asp_net_session,
                 break
         except SSIAuthError as e:
             logger.error("SSI auth lỗi: %s", e)
-            return False, {}
+            return False, {"auth_error": True, "error": str(e)}
         except Exception as e:
+            last_err = str(e)
             logger.warning("SSI validate lỗi (lần %s/%s): %s", attempt + 1, retries + 1, e)
         time.sleep(1)
 
     if cash is None:
-        return False, {}
+        return False, {"network_error": True, "error": last_err or "Không lấy được số dư tài khoản"}
 
     positions = []
     summary = {}
