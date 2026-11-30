@@ -182,6 +182,54 @@ class SSIHandlerTest(TestCase):
         self.assertEqual(orders[0]["volume"], 100)
 
     @patch("common.api.ssi.client.send_request")
+    def test_handle_orders_matched_with_ssi_v3(self, mock_send):
+        mock_send.return_value = {
+            "status": 200,
+            "data": {
+                "orderList": [
+                    {
+                        "orderId": "ORD001",
+                        "symbol": "EIB",
+                        "side": "S",
+                        "filledQty": 100,
+                        "avgPrice": 15.15,
+                        "inputTime": "2026/11/30 11:28:05",
+                        "orderStatus": "FF",
+                    },
+                    {
+                        "orderId": "ORD002",
+                        "symbol": "TPB",
+                        "side": "B",
+                        "filledQuantity": 200,
+                        "price": 12.1,
+                        "modifiedTime": "2026/11/30 11:30:15",
+                        "orderStatus": "FF",
+                    },
+                ]
+            },
+        }
+        matched_s = handler.handle_orders_matched("u", "0901351", "EIB", "", "", "", "S")
+        self.assertEqual(len(matched_s), 1)
+        self.assertEqual(matched_s[0]["orderNo"], "ORD001")
+        self.assertEqual(matched_s[0]["volume"], 100)
+        self.assertEqual(matched_s[0]["showPrice"], 15.15)
+        self.assertEqual(matched_s[0]["orderTime"], "11:28:05")
+
+        matched_b = handler.handle_orders_matched("u", "0901351", "TPB", "", "", "", "B")
+        self.assertEqual(len(matched_b), 1)
+        self.assertEqual(matched_b[0]["orderNo"], "ORD002")
+        self.assertEqual(matched_b[0]["volume"], 200)
+        self.assertEqual(matched_b[0]["showPrice"], 12.1)
+        self.assertEqual(matched_b[0]["orderTime"], "11:30:15")
+
+    def test_extract_time_str(self):
+        self.assertEqual(handler._extract_time_str("2026/11/30 11:28:05"), "11:28:05")
+        self.assertEqual(handler._extract_time_str("2026-11-30T11:28:05.123Z"), "11:28:05")
+        self.assertEqual(handler._extract_time_str("11:28:05"), "11:28:05")
+        self.assertEqual(handler._extract_time_str(""), "")
+        self.assertEqual(handler._extract_time_str(None), "")
+
+    @patch("common.api.ssi.client.send_request")
     def test_handle_cash_balance_service(self, mock_send):
         mock_send.return_value = {
             "status": 200,

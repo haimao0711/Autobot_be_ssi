@@ -1346,12 +1346,21 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                 try:
                     time.sleep(2)
                     res_matcheds_raw = handle_orders_matched(user_name, account, symbol, request_url, session, '', 'B') 
-                    res_matcheds = [o for o in res_matcheds_raw if o.get('orderTime', '') >= round_start_time_str] if res_matcheds_raw else []
+                    batch_order_set = {str(x) for x in current_batch_order_nums} if current_batch_order_nums else set()
+                    res_matcheds = []
+                    if res_matcheds_raw:
+                        for o in res_matcheds_raw:
+                            o_id = str(o.get('orderNo', '')) or str(o.get('orderId', ''))
+                            o_time = o.get('orderTime', '')
+                            if batch_order_set and o_id in batch_order_set:
+                                res_matcheds.append(o)
+                            elif o_time and round_start_time_str and o_time >= round_start_time_str:
+                                res_matcheds.append(o)
                     msg_end = f'✅ Hoàn tất tiến trình mua tay mã {symbol}.'
+                    time_now = datetime.now(timezone)
+                    start_time_order = time_now.strftime("%H:%M:%S ngày %d-%m-%Y")
+                    message_buy_matched = []
                     if res_matcheds:
-                        time_now = datetime.now(timezone)
-                        start_time_order = time_now.strftime("%H:%M:%S ngày %d-%m-%Y")
-                        message_buy_matched = []
                         buy_matched_overrall_attrs = {
                             'user_account': account, 'stock': symbol,
                             'number_order': len(res_matcheds), 'start_time_order': start_time_order,
@@ -1363,12 +1372,15 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                                 'stock': order['symbol'], 'price': order['showPrice'],
                                 'volume': order['volume'], 'status': order['status']
                             })
-                        message_buy_matched.append({'raw_text': msg_end})
-                        send_telegram_message_batch(user, MessageTypeEnum.OVERALL, message_buy_matched)
-                        send_telegram_message_batch(user, MessageTypeEnum.ACT, message_buy_matched)
                     else:
-                        send_message_telegram(user, MessageTypeEnum.OVERALL, msg_end)
-                        send_message_telegram(user, MessageTypeEnum.ACT, msg_end)
+                        buy_matched_overrall_attrs = {
+                            'user_account': account, 'stock': symbol,
+                            'number_order': '0 (Không có lệnh nào khớp)', 'start_time_order': start_time_order,
+                        }
+                        message_buy_matched.append({'status_signal': SignalTelegramEnum.BUY_MATCHED_OVERRAL, **buy_matched_overrall_attrs})
+                    message_buy_matched.append({'raw_text': msg_end})
+                    send_telegram_message_batch(user, MessageTypeEnum.OVERALL, message_buy_matched)
+                    send_telegram_message_batch(user, MessageTypeEnum.ACT, message_buy_matched)
                     
                     # Mở chốt lãi
                     ConfigurationServices.update_all_take_profit_flags_true(user, stock_id)
@@ -1986,23 +1998,32 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                 #Tổng kết các lệnh đã khớp theo symbol để send telegram 
                 try:          
                     res_matcheds_raw = handle_orders_matched(user_name, account, symbol, request_url, session, '', 'S')
-                    res_matcheds = [o for o in res_matcheds_raw if o.get('orderTime', '') >= round_start_time_str] if res_matcheds_raw else []
+                    batch_order_set = {str(x) for x in current_batch_order_nums} if current_batch_order_nums else set()
+                    res_matcheds = []
+                    if res_matcheds_raw:
+                        for o in res_matcheds_raw:
+                            o_id = str(o.get('orderNo', '')) or str(o.get('orderId', ''))
+                            o_time = o.get('orderTime', '')
+                            if batch_order_set and o_id in batch_order_set:
+                                res_matcheds.append(o)
+                            elif o_time and round_start_time_str and o_time >= round_start_time_str:
+                                res_matcheds.append(o)
                     msg_end = f'✅ Hoàn tất tiến trình bán tay mã {symbol}.'
+                    time_now = datetime.now(timezone)
+                    start_time_order = time_now.strftime("%H:%M:%S ngày %d-%m-%Y")
+                    message_sell_matched = []
                     if res_matcheds:
                         logger.info(f'danh sách các lệnh bán {symbol} đã khớp: {res_matcheds}')
-                        time_now = datetime.now(timezone)
-                        start_time_order = time_now.strftime("%H:%M:%S ngày %d-%m-%Y")
-                        message_sell_matched = []
                         sell_matched_overrall_attrs = {
                             'user_account': account,
                             'stock': symbol,
                             'number_order': len(res_matcheds),
                             'start_time_order': start_time_order,
-                            } 
+                        } 
                         message_sell_matched.append({
                             'status_signal': SignalTelegramEnum.SELL_MATCHED_OVERRAL,
                             **sell_matched_overrall_attrs
-                            })
+                        })
                         for order in res_matcheds:
                             message_sell_matched.append({
                                 'status_signal': SignalTelegramEnum.SELL_MATCHED_DETAIL,
@@ -2010,13 +2031,21 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                                 'price': order['showPrice'],
                                 'volume': order['volume'],
                                 'status': order['status']
-                                })
-                        message_sell_matched.append({'raw_text': msg_end})
-                        send_telegram_message_batch(user, MessageTypeEnum.OVERALL, message_sell_matched)
-                        send_telegram_message_batch(user, MessageTypeEnum.ACT, message_sell_matched)
+                            })
                     else:
-                        send_message_telegram(user, MessageTypeEnum.OVERALL, msg_end)
-                        send_message_telegram(user, MessageTypeEnum.ACT, msg_end)
+                        sell_matched_overrall_attrs = {
+                            'user_account': account,
+                            'stock': symbol,
+                            'number_order': '0 (Không có lệnh nào khớp)',
+                            'start_time_order': start_time_order,
+                        }
+                        message_sell_matched.append({
+                            'status_signal': SignalTelegramEnum.SELL_MATCHED_OVERRAL,
+                            **sell_matched_overrall_attrs
+                        })
+                    message_sell_matched.append({'raw_text': msg_end})
+                    send_telegram_message_batch(user, MessageTypeEnum.OVERALL, message_sell_matched)
+                    send_telegram_message_batch(user, MessageTypeEnum.ACT, message_sell_matched)
 
                 except Exception as e:
                     logger.info(f"Lỗi khi xử lý matched orders: {e}")
@@ -2699,15 +2728,24 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                 # Tổng kết các lệnh đã khớp theo symbol để send telegram   
                 if is_send_order_buy:
                     try:
-                        time.sleep(2) # Chờ 2s để VPS đồng bộ
+                        time.sleep(2) # Chờ 2s để SSI đồng bộ
                         res_matcheds_raw = handle_orders_matched(user_name, account, symbol, request_url, session, '', 'B') 
-                        res_matcheds = [o for o in res_matcheds_raw if o.get('orderTime', '') >= round_start_time_str] if res_matcheds_raw else []
+                        batch_order_set = {str(x) for x in current_batch_order_nums} if current_batch_order_nums else set()
+                        res_matcheds = []
+                        if res_matcheds_raw:
+                            for o in res_matcheds_raw:
+                                o_id = str(o.get('orderNo', '')) or str(o.get('orderId', ''))
+                                o_time = o.get('orderTime', '')
+                                if batch_order_set and o_id in batch_order_set:
+                                    res_matcheds.append(o)
+                                elif o_time and round_start_time_str and o_time >= round_start_time_str:
+                                    res_matcheds.append(o)
                         msg_end_buy = f'✅ Hoàn tất pha mua tự động mã {symbol}.'
+                        time_now = datetime.now(timezone)
+                        start_time_order = time_now.strftime("%H:%M:%S ngày %d-%m-%Y")
+                        message_buy_matched = []
                         if res_matcheds:
                             logger.info(f'danh sách các lệnh mua {symbol} đã khớp: {res_matcheds}')
-                            time_now = datetime.now(timezone)
-                            start_time_order = time_now.strftime("%H:%M:%S ngày %d-%m-%Y")
-                            message_buy_matched = []
                             buy_matched_overrall_attrs = {
                                 'user_account': account,
                                 'stock': symbol,
@@ -2723,13 +2761,18 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                                     'volume': order['volume'],
                                     'status': order['status']
                                 })
-                            message_buy_matched.append({'raw_text': msg_end_buy})
-                            send_telegram_message_batch(user, MessageTypeEnum.OVERALL, message_buy_matched)
-                            send_telegram_message_batch(user, MessageTypeEnum.ACT, message_buy_matched)
                         else:
                             logger.info(f'Không có lệnh mua {symbol} nào khớp trong đợt này.')
-                            send_message_telegram(user, MessageTypeEnum.OVERALL, msg_end_buy)
-                            send_message_telegram(user, MessageTypeEnum.ACT, msg_end_buy)
+                            buy_matched_overrall_attrs = {
+                                'user_account': account,
+                                'stock': symbol,
+                                'number_order': '0 (Không có lệnh nào khớp)',
+                                'start_time_order': start_time_order,
+                            }
+                            message_buy_matched.append({'status_signal': SignalTelegramEnum.BUY_MATCHED_OVERRAL, **buy_matched_overrall_attrs})
+                        message_buy_matched.append({'raw_text': msg_end_buy})
+                        send_telegram_message_batch(user, MessageTypeEnum.OVERALL, message_buy_matched)
+                        send_telegram_message_batch(user, MessageTypeEnum.ACT, message_buy_matched)
                         
                         # Luôn hủy các lệnh mua còn sót lại sau mỗi đợt
                         cancel_buy_order(user, user_name, account, symbol, request_url, session, 'Dọn dẹp lệnh mua sau phiên trade', "B")
@@ -2978,6 +3021,7 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                 logger.info(f'bắt đầu đặt lệnh sell {symbol} (Đã có lock từ đầu)')                
                 timezone = pytz.timezone('Asia/Ho_Chi_Minh')
                 round_start_time_str = datetime.now(timezone).strftime("%H:%M:%S")
+                current_batch_order_nums = [] # Reset lại mã lệnh cho phiên bán tự động này
                 if stock_data_trading is None or stock_data_trading.empty:
                     logger.info('Không có dữ liệu trading để xác định giá, hủy lệnh bán ở process_trading.')
                     send_message_telegram(user, MessageTypeEnum.OVERALL, f'Không tải được dữ liệu giá từ API cho {symbol}. Hủy yêu cầu bán tự động.')
@@ -3214,15 +3258,24 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
              #Tổng kết các lệnh đã khớp theo symbol để send telegram           
                 if is_send_order_sell:
                     try:
-                        time.sleep(2) # Chờ 2s để VPS đồng bộ
+                        time.sleep(2) # Chờ 2s để SSI đồng bộ
                         res_matcheds_raw = handle_orders_matched(user_name, account, symbol, request_url, session, '', 'S')
-                        res_matcheds = [o for o in res_matcheds_raw if o.get('orderTime', '') >= round_start_time_str] if res_matcheds_raw else []
+                        batch_order_set = {str(x) for x in current_batch_order_nums} if current_batch_order_nums else set()
+                        res_matcheds = []
+                        if res_matcheds_raw:
+                            for o in res_matcheds_raw:
+                                o_id = str(o.get('orderNo', '')) or str(o.get('orderId', ''))
+                                o_time = o.get('orderTime', '')
+                                if batch_order_set and o_id in batch_order_set:
+                                    res_matcheds.append(o)
+                                elif o_time and round_start_time_str and o_time >= round_start_time_str:
+                                    res_matcheds.append(o)
                         msg_end_sell = f'✅ Hoàn tất pha bán tự động mã {symbol}.'
+                        time_now = datetime.now(timezone)
+                        start_time_order = time_now.strftime("%H:%M:%S ngày %d-%m-%Y")
+                        message_sell_matched = []
                         if res_matcheds:
                             logger.info(f'danh sách các lệnh bán {symbol} đã khớp: {res_matcheds}')
-                            time_now = datetime.now(timezone)
-                            start_time_order = time_now.strftime("%H:%M:%S ngày %d-%m-%Y")
-                            message_sell_matched = []
                             sell_matched_overrall_attrs = {
                                 'user_account': account,
                                 'stock': symbol,
@@ -3238,13 +3291,18 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                                     'volume': order['volume'],
                                     'status': order['status']
                                 })
-                            message_sell_matched.append({'raw_text': msg_end_sell})
-                            send_telegram_message_batch(user, MessageTypeEnum.OVERALL, message_sell_matched)
-                            send_telegram_message_batch(user, MessageTypeEnum.ACT, message_sell_matched)
                         else:
                             logger.info(f'Không có lệnh bán {symbol} nào khớp trong đợt này.')
-                            send_message_telegram(user, MessageTypeEnum.OVERALL, msg_end_sell)
-                            send_message_telegram(user, MessageTypeEnum.ACT, msg_end_sell)
+                            sell_matched_overrall_attrs = {
+                                'user_account': account,
+                                'stock': symbol,
+                                'number_order': '0 (Không có lệnh nào khớp)',
+                                'start_time_order': start_time_order,
+                            }
+                            message_sell_matched.append({'status_signal': SignalTelegramEnum.SELL_MATCHED_OVERRAL, **sell_matched_overrall_attrs})
+                        message_sell_matched.append({'raw_text': msg_end_sell})
+                        send_telegram_message_batch(user, MessageTypeEnum.OVERALL, message_sell_matched)
+                        send_telegram_message_batch(user, MessageTypeEnum.ACT, message_sell_matched)
                         
                         # Hủy các lệnh bán còn sót lại
                         cancel_sell_order(user, user_name, account, symbol, request_url, session, 'Dọn dẹp lệnh bán sau phiên trade', "S")

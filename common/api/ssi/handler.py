@@ -8,6 +8,7 @@ import logging
 import random
 import time
 from datetime import datetime, timedelta
+import pytz
 
 from common.api.smartone.enums import SideOrderEnum, StatusOrderEnum
 from common.api.ssi import client as ssi_client
@@ -46,6 +47,42 @@ def _first(item, *keys, default=None):
         if item.get(k) not in (None, ""):
             return item[k]
     return default
+
+
+def _extract_time_str(time_val) -> str:
+    """Chuẩn hóa giá trị thời gian (string, ISO, timestamp) thành chuỗi 'HH:MM:SS'."""
+    if not time_val:
+        return ""
+    if isinstance(time_val, (int, float)):
+        try:
+            ts = float(time_val)
+            if ts > 1e11:  # epoch millisecond
+                ts /= 1000.0
+            dt = datetime.fromtimestamp(ts, pytz.timezone('Asia/Ho_Chi_Minh'))
+            return dt.strftime("%H:%M:%S")
+        except Exception:
+            return ""
+
+    val_str = str(time_val).strip()
+    if not val_str:
+        return ""
+
+    # YYYY/MM/DD HH:MM:SS hoặc YYYY-MM-DD HH:MM:SS
+    if " " in val_str:
+        parts = val_str.split(" ")
+        time_part = parts[-1]
+        return time_part.split(".")[0]
+
+    # ISO 8601: YYYY-MM-DDTHH:MM:SS...
+    if "T" in val_str:
+        time_part = val_str.split("T")[-1]
+        return time_part.split(".")[0].replace("Z", "")
+
+    # Đã là HH:MM:SS
+    if ":" in val_str:
+        return val_str.split(".")[0]
+
+    return val_str
 
 
 def _as_list(data):
@@ -479,12 +516,12 @@ def handle_orders_matched(user_account, trade_account, symbol, url, valid_sessio
             o_side = "S"
 
         o_symbol = str(_first(o, "symbol", "instrumentID", default="")).upper()
-        o_filled = int(_num(_first(o, "filledQuantity", "filledQty", default=0)))
+        o_filled = int(_num(_first(o, "filledQuantity", "filledQty", "matchedQuantity", "matchedQty", "cumQuantity", "cumQty", "matchQty", default=0)))
 
         if o_filled <= 0:
             continue
 
-        order_id = str(_first(o, "orderId", "orderNo", "uniqueID", default=""))
+        order_id = str(_first(o, "orderId", "orderNo", "uniqueID", "clientRequestId", default=""))
         if not order_id:
             continue
 
@@ -492,13 +529,16 @@ def handle_orders_matched(user_account, trade_account, symbol, url, valid_sessio
         side_match = (target_side == "ALL") or (o_side == target_side)
 
         if symbol_match and side_match:
+            time_raw = _first(o, "modifiedTime", "inputTime", "orderTime", "time", "transTime", "dateTime", "createdTime", default="")
+            order_time = _extract_time_str(time_raw)
             matched.append({
                 "orderNo": order_id,
+                "orderId": order_id,
                 "side": o_side,
                 "symbol": o_symbol,
-                "showPrice": _from_vnd(_first(o, "avgPrice", "price", default=0)),
+                "showPrice": _from_vnd(_first(o, "avgPrice", "matchPrice", "price", "avgMatchPrice", default=0)),
                 "volume": o_filled,
-                "orderTime": str(_first(o, "orderTime", "time", default="")),
+                "orderTime": order_time,
                 "status": "Đã khớp",
             })
 
