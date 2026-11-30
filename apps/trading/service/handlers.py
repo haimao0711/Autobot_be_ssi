@@ -1184,11 +1184,6 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
 
                 # Send telegram tổng hợp khi thực hiện đặt xong các lệnh mua
                 if is_send_order_buy:
-                    actual_orders = [m for m in buy_messages if m.get('status_signal') == SignalTelegramEnum.BUY_ORDER_DETAIL]
-                    if actual_orders and buy_messages and buy_messages[0].get('status_signal') == SignalTelegramEnum.BUY_ORDER_OVERRAL:
-                        buy_messages[0]['number_order'] = len(actual_orders)
-                        buy_messages[0]['volume_set_buy'] = sum(m.get('volume', 0) for m in actual_orders)
-
                     send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_buy, **buy_attrs)
                     send_telegram_message(user, MessageTypeEnum.ACT, status_signal=status_buy, **buy_attrs)             
                     send_telegram_message_batch(user, MessageTypeEnum.OVERALL, buy_messages)
@@ -1850,11 +1845,6 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                         redis_lock.release()
                 # Send telegram tổng hợp khi thực hiện đặt xong các lệnh bán
                 if is_send_order_sell:
-                    actual_orders = [m for m in sell_messages if m.get('status_signal') == SignalTelegramEnum.SELL_ORDER_DETAIL]
-                    if actual_orders and sell_messages and sell_messages[0].get('status_signal') == SignalTelegramEnum.SELL_ORDER_OVERRAL:
-                        sell_messages[0]['number_order'] = len(actual_orders)
-                        sell_messages[0]['volume'] = sum(m.get('volume', 0) for m in actual_orders)
-
                     send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_sell, **sell_attrs)
                     send_telegram_message(user, MessageTypeEnum.ACT, status_signal=status_sell, **sell_attrs)
                     send_telegram_message_batch(user, MessageTypeEnum.OVERALL, sell_messages)
@@ -2446,11 +2436,6 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                 
                         # Send telegram tổng hợp khi thực hiện đặt xong các lệnh mua
                         if is_send_order_buy:
-                            actual_orders = [m for m in buy_messages if m.get('status_signal') == SignalTelegramEnum.BUY_ORDER_DETAIL]
-                            if actual_orders and buy_messages and buy_messages[0].get('status_signal') == SignalTelegramEnum.BUY_ORDER_OVERRAL:
-                                buy_messages[0]['number_order'] = len(actual_orders)
-                                buy_messages[0]['volume_set_buy'] = sum(m.get('volume', 0) for m in actual_orders)
-
                             send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_buy, **buy_attrs)              
                             send_telegram_message_batch(user, MessageTypeEnum.OVERALL, buy_messages)
                         # Send telegram hành động
@@ -3113,11 +3098,6 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                                 logger.info(f"[{symbol}] [Auto] Lệnh bán lần thứ {i+1} hàm handle_sell_service thất bại: {error_msg}")
                 # Send telegram tổng hợp khi thực hiện đặt xong các lệnh bán
                 if is_send_order_sell:
-                    actual_orders = [m for m in sell_messages if m.get('status_signal') == SignalTelegramEnum.SELL_ORDER_DETAIL]
-                    if actual_orders and sell_messages and sell_messages[0].get('status_signal') == SignalTelegramEnum.SELL_ORDER_OVERRAL:
-                        sell_messages[0]['number_order'] = len(actual_orders)
-                        sell_messages[0]['volume'] = sum(m.get('volume', 0) for m in actual_orders)
-
                     if status_sell == SignalTelegramEnum.TAKEPROFIT: 
                         send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_sell, **sell_take_profit) 
                         send_telegram_message(user, MessageTypeEnum.ACT, status_signal=status_sell, **sell_take_profit) 
