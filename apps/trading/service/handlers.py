@@ -20,7 +20,7 @@ from apps.trading.service.constants import VALID_TIME_REQUEST_BUY, VALID_TIME_RE
 from apps.trading.service.download import download_data, download_sales_volume
 from apps.trading.service.helper import (render_message, round_to_nearest_hundred, should_sell_take_profit, should_take_profit_bolinger, is_valid_time_to_buy, is_valid_time_to_sell,
                                          send_telegram_message, send_telegram_message_batch, should_buy, should_buy_following, should_buy_trading, should_sell, should_sell_trading)
-from apps.trading.service.utils import round_up_to_unit, round_to_unit, revert_status_request_trade, get_percent_in_de
+from apps.trading.service.utils import round_up_to_unit, round_to_unit, revert_status_request_trade, get_percent_in_de, calculate_ladder_prices
 from apps.telegram.sender import send_message, send_message_telegram
 
 # from apps.balance.services import BalanceService
@@ -1104,7 +1104,21 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                         
                         # Chia đều phần còn lại của volume to buy
                         number_to_order = min(int(number_order), volume // 100)
-                        if volume >= 100:
+                        if volume >= 100 and number_to_order > 0:
+                            used_buy_prices = set()
+                            if is_send_order_buy and 'buy_order_sensitive_attrs' in locals():
+                                used_buy_prices.add(buy_order_sensitive_attrs.get('price'))
+
+                            ladder_prices = calculate_ladder_prices(
+                                base_start_price=price_set_buy,
+                                add_price=add_price_buy,
+                                step_price=step_price,
+                                count=number_to_order,
+                                side="B",
+                                min_price=floor_price,
+                                existing_prices=used_buy_prices
+                            )
+
                             for i in range(number_to_order):
                                 divisor = number_to_order - i
                                 if i != number_to_order - 1:
@@ -1114,8 +1128,7 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                                 
                                 # Gửi các lệnh buy tương tự process_trading
                                 ref_id = f"{user_name}.I.test.{int(time.time()*1000)}"
-                                raw_price = price_set_buy - add_price_buy - i*step_price
-                                price = round_to_unit(raw_price, step_price)
+                                price = ladder_prices[i] if i < len(ladder_prices) else round_to_unit(price_set_buy - add_price_buy - i*step_price, step_price)
                                 if price < floor_price:
                                     price = round(floor_price, 2)
                                 
@@ -1171,6 +1184,11 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
 
                 # Send telegram tổng hợp khi thực hiện đặt xong các lệnh mua
                 if is_send_order_buy:
+                    actual_orders = [m for m in buy_messages if m.get('status_signal') == SignalTelegramEnum.BUY_ORDER_DETAIL]
+                    if actual_orders and buy_messages and buy_messages[0].get('status_signal') == SignalTelegramEnum.BUY_ORDER_OVERRAL:
+                        buy_messages[0]['number_order'] = len(actual_orders)
+                        buy_messages[0]['volume_set_buy'] = sum(m.get('volume', 0) for m in actual_orders)
+
                     send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_buy, **buy_attrs)
                     send_telegram_message(user, MessageTypeEnum.ACT, status_signal=status_buy, **buy_attrs)             
                     send_telegram_message_batch(user, MessageTypeEnum.OVERALL, buy_messages)
@@ -1664,7 +1682,8 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                 if is_use_candle_trading_sell_second and chart_trading_sell_second != 'OFF':
                     price_set_sell = max(start_price, price_current, start_price_second)
                 else:
-                    price_set_sell = max(start_price, price_current)
+                    price_set_sell = max(start_price, price_current) 
+                price_set_sell = round_to_unit(price_set_sell, step_price)
                 
                 price_set_sell = round_to_unit(price_set_sell, step_price)
                 number_order = trading_config.stock_config_number_pid_sell_once_time 
@@ -1769,7 +1788,21 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
 
                         # Chia đều phần còn lại của volume to sell
                         number_to_order = min(int(number_order), volume // 100)
-                        if volume >= 100:
+                        if volume >= 100 and number_to_order > 0:
+                            used_sell_prices = set()
+                            if is_send_order_sell and 'sell_order_sensitive_attrs' in locals():
+                                used_sell_prices.add(sell_order_sensitive_attrs.get('price'))
+
+                            ladder_prices = calculate_ladder_prices(
+                                base_start_price=price_set_sell,
+                                add_price=add_price_sell,
+                                step_price=step_price,
+                                count=number_to_order,
+                                side="S",
+                                max_price=ceil_price,
+                                existing_prices=used_sell_prices
+                            )
+
                             for i in range(number_to_order):
                                 divisor = number_to_order - i
                                 if i != number_to_order - 1:
@@ -1779,8 +1812,7 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                                 
                                 # Gửi các lệnh sell tương tự process_trading
                                 ref_id = f"{user_name}.I.test.{int(time.time()*1000)}"
-                                raw_price = price_set_sell + add_price_sell + i * step_price
-                                price = round_to_unit(raw_price, step_price)
+                                price = ladder_prices[i] if i < len(ladder_prices) else round_to_unit(price_set_sell + add_price_sell + i * step_price, step_price)
                                 if price > ceil_price:
                                     price = round(ceil_price, 2)
                                     
@@ -1818,6 +1850,11 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                         redis_lock.release()
                 # Send telegram tổng hợp khi thực hiện đặt xong các lệnh bán
                 if is_send_order_sell:
+                    actual_orders = [m for m in sell_messages if m.get('status_signal') == SignalTelegramEnum.SELL_ORDER_DETAIL]
+                    if actual_orders and sell_messages and sell_messages[0].get('status_signal') == SignalTelegramEnum.SELL_ORDER_OVERRAL:
+                        sell_messages[0]['number_order'] = len(actual_orders)
+                        sell_messages[0]['volume'] = sum(m.get('volume', 0) for m in actual_orders)
+
                     send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_sell, **sell_attrs)
                     send_telegram_message(user, MessageTypeEnum.ACT, status_signal=status_sell, **sell_attrs)
                     send_telegram_message_batch(user, MessageTypeEnum.OVERALL, sell_messages)
@@ -2282,6 +2319,7 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                             price_set_buy = min(start_price, price_current, start_price_second)
                         else:
                             price_set_buy = min(start_price, price_current)
+                        price_set_buy = round_to_unit(price_set_buy, step_price)
                         number_order = trading_config.stock_config_number_pid_buy_once_time
                         slippage_buy = trading_config.stock_config_slippage_buy
                         # Dao động cộng trừ    
@@ -2358,7 +2396,21 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                                 logger.info(f"[{symbol}] [Auto] Lệnh mua nhạy cảm handle_buy_service thất bại: {error_msg}")
                         # Chia đều phần còn lại của volume to buy
                         number_order = min(number_order, volume // 100)
-                        if volume >=100:
+                        if volume >= 100 and number_order > 0:
+                            used_buy_prices = set()
+                            if is_send_order_buy and 'buy_order_sensitive_attrs' in locals():
+                                used_buy_prices.add(buy_order_sensitive_attrs.get('price'))
+
+                            ladder_prices = calculate_ladder_prices(
+                                base_start_price=price_set_buy,
+                                add_price=add_price_buy,
+                                step_price=step_price,
+                                count=int(number_order),
+                                side="B",
+                                min_price=floor_price,
+                                existing_prices=used_buy_prices
+                            )
+
                             for i in range(int(number_order)):
                                 divisor = number_order - i
                                 if i != int(number_order) - 1:
@@ -2367,7 +2419,7 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                                     volume_buy = round_to_nearest_hundred(volume)
                                 # Gửi các lệnh buy sử dụng round_to_unit
                                 ref_id = f"{user_name}.I.test.{int(time.time()*1000)}"
-                                price = round_to_unit(price_set_buy - add_price_buy - i*step_price, step_price)
+                                price = ladder_prices[i] if i < len(ladder_prices) else round_to_unit(price_set_buy - add_price_buy - i*step_price, step_price)
                                 if price < floor_price:
                                     price = round(floor_price, 2)
                                 if volume_buy >= 100:
@@ -2393,7 +2445,12 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                                 volume -= volume_buy  
                 
                         # Send telegram tổng hợp khi thực hiện đặt xong các lệnh mua
-                        if is_send_order_buy:                    
+                        if is_send_order_buy:
+                            actual_orders = [m for m in buy_messages if m.get('status_signal') == SignalTelegramEnum.BUY_ORDER_DETAIL]
+                            if actual_orders and buy_messages and buy_messages[0].get('status_signal') == SignalTelegramEnum.BUY_ORDER_OVERRAL:
+                                buy_messages[0]['number_order'] = len(actual_orders)
+                                buy_messages[0]['volume_set_buy'] = sum(m.get('volume', 0) for m in actual_orders)
+
                             send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_buy, **buy_attrs)              
                             send_telegram_message_batch(user, MessageTypeEnum.OVERALL, buy_messages)
                         # Send telegram hành động
@@ -2949,6 +3006,7 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                     price_set_sell = max(start_price, price_current, start_price_second)
                 else:
                     price_set_sell = max(start_price, price_current) 
+                price_set_sell = round_to_unit(price_set_sell, step_price) 
                 number_order = trading_config.stock_config_number_pid_sell_once_time
                 time_now = datetime.now(timezone)
                 start_time_order = time_now.strftime("%H:%M:%S ngày %d-%m-%Y")                
@@ -3008,18 +3066,33 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                 # Chia đều phần còn lại của volume to sell
                 if volume >= 100:
                     number_order = min(number_order, volume // 100)
-                    for i in range(int(number_order)):
-                        divisor = number_order - i
-                        if i != int(number_order) - 1:
-                            volume_sell = round_to_nearest_hundred(volume / divisor)
-                        else:
-                            volume_sell = round_to_nearest_hundred(volume / divisor) if volume % 100 != 0 else int(volume)
-                        volume -= volume_sell
-                        # Gửi các lệnh sell sử dụng round_to_unit
-                        ref_id = f"{user_name}.I.test.{int(time.time()*1000)}"
-                        price = round_to_unit(price_set_sell + add_price_sell + i*step_price, step_price)
-                        if price > ceil_price:
-                            price = round(ceil_price, 2)
+                    if number_order > 0:
+                        used_sell_prices = set()
+                        if is_send_order_sell and 'sell_order_sensitive_attrs' in locals():
+                            used_sell_prices.add(sell_order_sensitive_attrs.get('price'))
+
+                        ladder_prices = calculate_ladder_prices(
+                            base_start_price=price_set_sell,
+                            add_price=add_price_sell,
+                            step_price=step_price,
+                            count=int(number_order),
+                            side="S",
+                            max_price=ceil_price,
+                            existing_prices=used_sell_prices
+                        )
+
+                        for i in range(int(number_order)):
+                            divisor = number_order - i
+                            if i != int(number_order) - 1:
+                                volume_sell = round_to_nearest_hundred(volume / divisor)
+                            else:
+                                volume_sell = round_to_nearest_hundred(volume / divisor) if volume % 100 != 0 else int(volume)
+                            volume -= volume_sell
+                            # Gửi các lệnh sell sử dụng round_to_unit
+                            ref_id = f"{user_name}.I.test.{int(time.time()*1000)}"
+                            price = ladder_prices[i] if i < len(ladder_prices) else round_to_unit(price_set_sell + add_price_sell + i*step_price, step_price)
+                            if price > ceil_price:
+                                price = round(ceil_price, 2)
                         if volume_sell >= 100:
                             res_sell = handle_sell_service(user_name, account, request_url, symbol, session, asp_net_session, price,  volume_sell, ref_id)
                             logger.info(f"[{symbol}] [Auto] KẾT QUẢ GỌI handle_sell_service (Lệnh bán lần {i+1}): {res_sell}")
@@ -3040,6 +3113,11 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                                 logger.info(f"[{symbol}] [Auto] Lệnh bán lần thứ {i+1} hàm handle_sell_service thất bại: {error_msg}")
                 # Send telegram tổng hợp khi thực hiện đặt xong các lệnh bán
                 if is_send_order_sell:
+                    actual_orders = [m for m in sell_messages if m.get('status_signal') == SignalTelegramEnum.SELL_ORDER_DETAIL]
+                    if actual_orders and sell_messages and sell_messages[0].get('status_signal') == SignalTelegramEnum.SELL_ORDER_OVERRAL:
+                        sell_messages[0]['number_order'] = len(actual_orders)
+                        sell_messages[0]['volume'] = sum(m.get('volume', 0) for m in actual_orders)
+
                     if status_sell == SignalTelegramEnum.TAKEPROFIT: 
                         send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_sell, **sell_take_profit) 
                         send_telegram_message(user, MessageTypeEnum.ACT, status_signal=status_sell, **sell_take_profit) 

@@ -193,17 +193,7 @@ def is_within_time_range(start_time_str, end_time_str, current_time):
     return start_time <= current_time <= end_time
 
 
-def round_up_to_unit(val1: float, val2: float, unit: float) -> float:
-    average = (val1 + val2) / 2
-
-    rounded_up = math.ceil(average / unit) * unit
-
-    return rounded_up
-
-def round_to_unit(value: float, unit: float) -> float:
-    if unit == 0:
-        return value
-    return round(round(value / unit) * unit, 2)
+from apps.trading.service.math_utils import round_to_unit, round_up_to_unit, calculate_ladder_prices
 
 def revert_status_request_trade(user, stock_id, reset_is_trading=True):
     from apps.configuration.details.overview.views import ConfigurationOverviewRequestViews

@@ -197,3 +197,22 @@ class SSIHandlerTest(TestCase):
         self.assertEqual(res["cash_balance"], 50000000)
         self.assertEqual(res["total_assets"], 100000000)
         self.assertEqual(res["cash_available"], 80000000)
+
+
+class LadderPricesTest(TestCase):
+    def test_ladder_prices_no_duplicate(self):
+        from apps.trading.service.math_utils import calculate_ladder_prices
+        # Test case thực tế FPT giá 44.65, add 0.4, step 0.1, 6 lệnh
+        buy_prices = calculate_ladder_prices(44.65, 0.4, 0.1, 6, "B", min_price=40.0)
+        self.assertEqual(buy_prices, [44.2, 44.1, 44.0, 43.9, 43.8, 43.7])
+        self.assertEqual(len(buy_prices), len(set(buy_prices)))
+
+        # Test case bán
+        sell_prices = calculate_ladder_prices(44.65, 0.4, 0.1, 6, "S", max_price=50.0)
+        self.assertEqual(sell_prices, [45.0, 45.1, 45.2, 45.3, 45.4, 45.5])
+        self.assertEqual(len(sell_prices), len(set(sell_prices)))
+
+        # Test case tránh trùng với giá lệnh nhạy cảm đã đặt
+        buy_with_sens = calculate_ladder_prices(44.65, 0.4, 0.1, 6, "B", min_price=40.0, existing_prices={44.2})
+        self.assertNotIn(44.2, buy_with_sens)
+        self.assertEqual(len(buy_with_sens), len(set(buy_with_sens)))
