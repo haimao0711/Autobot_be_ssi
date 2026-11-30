@@ -365,6 +365,14 @@ def update_buy_order(user_name: str, account: str, symbol: str, request_url: str
     else:
         logger.info(f"Không có danh sách chưa khớp để update buy stock {symbol}. Ngưng update lệnh")
 
+    # Chỉ gửi tin nhắn nếu có ít nhất một lệnh sửa hoặc hủy thành công từ sàn
+    has_success_detail = any(
+        m.get('status_signal') in (SignalTelegramEnum.BUY_UPDATE_DETAIL, SignalTelegramEnum.BUY_CANCEL_DETAIL)
+        for m in message_buy_update
+    )
+    if not has_success_detail:
+        message_buy_update = []
+
     return message_buy_update, new_order_nums
 
 
@@ -428,7 +436,12 @@ def cancel_buy_order(user: User,user_name: str, account: str, symbol: str, reque
                 logger.info(f'Chua huy duoc lenh mua {symbol}')
                 all_success = False
 
-        if message_buy_cancel:
+        # Chỉ gửi tin nhắn nếu có ít nhất một lệnh hủy thành công từ sàn
+        has_success_detail = any(
+            m.get('status_signal') == SignalTelegramEnum.BUY_CANCEL_DETAIL
+            for m in message_buy_cancel
+        )
+        if has_success_detail:
             send_telegram_message_batch(user, MessageTypeEnum.OVERALL, message_buy_cancel)
             send_telegram_message_batch(user, MessageTypeEnum.ACT, message_buy_cancel)
             
@@ -535,6 +548,14 @@ def update_sell_order(user_name: str, account: str, symbol: str, request_url: st
     else: 
         logger.info(f"Không có danh sách chưa khớp để update sell {symbol}. Ngưng update lệnh")
 
+    # Chỉ gửi tin nhắn nếu có ít nhất một lệnh sửa hoặc hủy thành công từ sàn
+    has_success_detail = any(
+        m.get('status_signal') in (SignalTelegramEnum.SELL_UPDATE_DETAIL, SignalTelegramEnum.SELL_CANCEL_DETAIL)
+        for m in message_sell_update
+    )
+    if not has_success_detail:
+        message_sell_update = []
+
     return message_sell_update, new_order_nums
 
 def cancel_sell_order(user: User, user_name: str, account: str, symbol: str, request_url: str, session: str, reason: str, side: str) -> bool:
@@ -596,8 +617,12 @@ def cancel_sell_order(user: User, user_name: str, account: str, symbol: str, req
             except Exception as e:
                 logger.error(f"Lỗi khi hủy lệnh đơn lẻ {symbol}: {e}")
                 all_success = False
-        # Send telegram   
-        if message_cancel:
+        # Send telegram chỉ khi có ít nhất một lệnh hủy thành công từ sàn
+        has_success_detail = any(
+            m.get('status_signal') == SignalTelegramEnum.SELL_CANCEL_DETAIL
+            for m in message_cancel
+        )
+        if has_success_detail:
             send_telegram_message_batch(user, MessageTypeEnum.OVERALL, message_cancel)
             send_telegram_message_batch(user, MessageTypeEnum.ACT, message_cancel)
         return all_success
