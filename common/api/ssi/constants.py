@@ -41,6 +41,13 @@ FINAL_ORDER_STATUSES = {
     "DA_HUY", "KHOP_HET", "TU_CHOI"
 }
 
+# Trạng thái lệnh bị từ chối / hủy / hết hạn (đặt không thành công hoặc bị Sở từ chối)
+REJECTED_ORDER_STATUSES = {
+    "RJ", "REJECTED", "TU_CHOI", "REJECT",
+    "EX", "EXPIRED",
+    "CL", "CANCELLED", "CANCELED", "DA_HUY",
+}
+
 # Giá chặn trần / sàn mặc định
 UNKNOWN_CEIL_PRICE = 10 ** 9
 UNKNOWN_FLOOR_PRICE = 0

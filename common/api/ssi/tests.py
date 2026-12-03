@@ -229,6 +229,64 @@ class SSIHandlerTest(TestCase):
         self.assertEqual(handler._extract_time_str(""), "")
         self.assertEqual(handler._extract_time_str(None), "")
 
+    @patch("common.api.ssi.client.ensure_token", return_value="tok")
+    @patch("common.api.ssi.client.send_request")
+    def test_place_order_rejected_in_200_response(self, mock_send, _mock_tok):
+        mock_send.return_value = {
+            "clientRequestId": "req-1",
+            "orderId": "ORD_RJ_1",
+            "orderStatus": "RJ",
+            "message": "Không đủ sức mua",
+        }
+        res = handler.handle_buy_service("u", "0901351", "", "FPT", "", "", 44.2, 100, "ref1")
+        self.assertIsNone(res.get("order_num"))
+        self.assertIn("RJ", res.get("error", ""))
+        self.assertIn("Không đủ sức mua", res.get("error", ""))
+
+    @patch("common.api.ssi.client.send_request")
+    def test_handle_check_orders_status(self, mock_send):
+        mock_send.return_value = {
+            "status": 200,
+            "data": {
+                "orderList": [
+                    {
+                        "orderId": "ORD_OK",
+                        "symbol": "FPT",
+                        "side": "B",
+                        "quantity": 200,
+                        "filledQty": 0,
+                        "orderStatus": "PD",
+                        "message": "",
+                    },
+                    {
+                        "orderId": "ORD_RJ",
+                        "symbol": "FPT",
+                        "side": "B",
+                        "quantity": 300,
+                        "filledQty": 0,
+                        "orderStatus": "RJ",
+                        "message": "Vượt sức mua",
+                    },
+                    {
+                        "orderId": "ORD_FF",
+                        "symbol": "FPT",
+                        "side": "S",
+                        "quantity": 100,
+                        "filledQty": 100,
+                        "orderStatus": "FF",
+                        "message": "",
+                    },
+                ]
+            },
+        }
+        status_map = handler.handle_check_orders_status("u", "0901351", ["ORD_OK", "ORD_RJ", "ORD_FF"])
+        self.assertFalse(status_map["ORD_OK"]["is_rejected"])
+        self.assertEqual(status_map["ORD_OK"]["display_status"], "Chưa khớp")
+        self.assertTrue(status_map["ORD_RJ"]["is_rejected"])
+        self.assertEqual(status_map["ORD_RJ"]["reason"], "Vượt sức mua")
+        self.assertFalse(status_map["ORD_FF"]["is_rejected"])
+        self.assertEqual(status_map["ORD_FF"]["display_status"], "Đã khớp")
+
     @patch("common.api.ssi.client.send_request")
     def test_handle_cash_balance_service(self, mock_send):
         mock_send.return_value = {

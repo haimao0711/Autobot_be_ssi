@@ -23,6 +23,7 @@ from common.api.ssi.constants import (
     FINAL_ORDER_STATUSES,
     ORDER_TYPE_LIMIT,
     PRICE_UNIT,
+    REJECTED_ORDER_STATUSES,
     SSI_ORDER_PRICE_IN_THOUSAND,
     SIDE_BUY,
     UNKNOWN_CEIL_PRICE,
@@ -301,7 +302,26 @@ def _place(user_account, trade_account, symbol, price, volume, ref_id, side):
     data = res.get("data") or res.get("result") or {}
     if not isinstance(data, dict):
         data = {}
-    # Response 200 của SSI v3 trả orderId ở root: {"clientRequestId","orderId","orderStatus",...}
+    # Response 200 của SSI v3 trả orderId & orderStatus ở root: {"clientRequestId","orderId","orderStatus",...}
+    order_status = str(
+        _first(data, "orderStatus", "status") or _first(res, "orderStatus", "status") or ""
+    ).strip().upper()
+    if order_status in REJECTED_ORDER_STATUSES:
+        reject_msg = (
+            _first(data, "message", "rejectReason", "msg", "reason")
+            or _first(res, "message", "rejectReason", "msg", "error", "reason")
+            or f"Trạng thái lệnh: {order_status}"
+        )
+        logger.error(
+            "SSI đặt lệnh %s bị từ chối ngay trong phản hồi (orderStatus=%s): %s",
+            symbol, order_status, res,
+        )
+        return {
+            "error": f"Lệnh bị sàn từ chối ({order_status}): {reject_msg}",
+            "rc": 400,
+            "order_status": order_status,
+        }
+
     order_num = _first(data, "orderId", "orderNo", "uniqueID") or _first(res, "orderId", "orderNo", "uniqueID")
     if not order_num:
         err_msg = res.get("msg") or res.get("message") or res.get("error") or "Không nhận được Order ID từ SSI"
@@ -314,6 +334,7 @@ def _place(user_account, trade_account, symbol, price, volume, ref_id, side):
         "price": float(price),
         "account": account.account_num,
         "order_num": str(order_num),
+        "order_status": order_status,
         "time": datetime.now().strftime("%H:%M:%S"),
         "ref_id": ref_id,
         "status": "Chưa khớp",
@@ -543,6 +564,73 @@ def handle_orders_matched(user_account, trade_account, symbol, url, valid_sessio
             })
 
     return matched
+
+
+def handle_check_orders_status(user_account, trade_account, order_nums):
+    """Kiểm tra trạng thái thực tế trên orderBook SSI cho danh sách order_num vừa đặt.
+
+    Trả về dict mapping {str(order_num): {
+        "orderStatus": str,
+        "is_rejected": bool,
+        "filled": int,
+        "quantity": int,
+        "display_status": str,
+        "reason": str,
+    }}.
+    Nếu không lấy được orderBook (lỗi mạng/API), trả về {} để không loại nhầm lệnh.
+    """
+    if not order_nums:
+        return {}
+
+    target_ids = {str(x).strip() for x in order_nums if x is not None and str(x).strip()}
+    if not target_ids:
+        return {}
+
+    try:
+        account = _account(user_account, trade_account)
+        orders = _get_order_book(account)
+    except Exception as e:
+        logger.warning("SSI handle_check_orders_status lỗi khi truy vấn orderBook: %s", e)
+        return {}
+
+    result = {}
+    for o in orders:
+        candidate_ids = [
+            str(o.get(k)).strip()
+            for k in ("orderId", "orderNo", "uniqueID", "clientRequestId")
+            if o.get(k) not in (None, "")
+        ]
+        matched_ids = [cid for cid in candidate_ids if cid in target_ids]
+        if not matched_ids:
+            continue
+
+        order_status = str(_first(o, "orderStatus", "status", default="")).strip().upper()
+        o_qty = int(_num(_first(o, "quantity", default=0)))
+        o_filled = int(_num(_first(o, "filledQuantity", "filledQty", "matchedQuantity", "matchedQty", default=0)))
+        reason = str(_first(o, "message", "rejectReason", "reason", "msg", default="") or "").strip()
+
+        is_rejected = (order_status in REJECTED_ORDER_STATUSES) and (o_filled <= 0)
+        if is_rejected:
+            display_status = "Từ chối"
+        elif o_filled > 0 and ((o_qty > 0 and o_filled >= o_qty) or order_status in ("FF", "FILLED", "KHOP_HET")):
+            display_status = "Đã khớp"
+        elif o_filled > 0:
+            display_status = "Khớp một phần"
+        else:
+            display_status = "Chưa khớp"
+
+        info = {
+            "orderStatus": order_status,
+            "is_rejected": is_rejected,
+            "filled": o_filled,
+            "quantity": o_qty,
+            "display_status": display_status,
+            "reason": reason,
+        }
+        for mid in matched_ids:
+            result[mid] = info
+
+    return result
 
 
 def handle_transaction_service(user_account, trade_account, url, valid_session,
