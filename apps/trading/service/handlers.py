@@ -58,10 +58,12 @@ def filter_rejected_orders_after_place(
 ):
     """Đối soát trạng thái thực tế trên orderBook SSI sau khi rải lệnh.
 
-    - Loại bỏ các lệnh bị sàn/Sở chuyển sang trạng thái 'Từ chối' (RJ/REJECTED/EX/CL)
-      ra khỏi tin nhắn báo đặt lệnh thành công và khỏi current_batch_order_nums.
-    - Gửi cảnh báo riêng về các lệnh bị từ chối kèm lý do từ sàn.
-    - Trả về (filtered_messages, has_valid_order).
+    - Giữ nguyên tất cả các lệnh trong tin nhắn gửi Telegram, nhưng sửa trạng thái
+      của các lệnh bị sàn/Sở từ chối (RJ/REJECTED/EX/CL) thành 'Bị từ chối'.
+    - Loại các order_num bị từ chối khỏi current_batch_order_nums.
+    - Trả về (updated_messages, has_any_detail, has_active_order):
+        + has_any_detail: True nếu có ít nhất 1 lệnh (kể cả 'Bị từ chối') để gửi Telegram.
+        + has_active_order: True nếu có ít nhất 1 lệnh hợp lệ trên sàn để theo dõi/sửa lệnh.
     """
     detail_signals = (SignalTelegramEnum.BUY_ORDER_DETAIL, SignalTelegramEnum.SELL_ORDER_DETAIL)
     order_status_map = {}
@@ -72,59 +74,52 @@ def filter_rejected_orders_after_place(
             logger.warning(f"[{symbol}] Không thể đối soát trạng thái lệnh sau khi đặt {side_label}: {e}")
             order_status_map = {}
 
-    filtered_messages = []
-    rejected_lines = []
+    updated_messages = []
     rejected_order_ids = set()
+    has_any_detail = False
+    has_active_order = False
 
     for item in messages:
         if not isinstance(item, dict):
-            filtered_messages.append(item)
+            updated_messages.append(item)
             continue
 
         msg_copy = dict(item)
         oid = msg_copy.pop('_order_num', None)
         sig = msg_copy.get('status_signal')
 
-        if sig in detail_signals and oid:
-            oid_str = str(oid).strip()
-            info = order_status_map.get(oid_str)
-            if info and info.get('is_rejected'):
-                rejected_order_ids.add(oid_str)
-                reason_text = f" - Lý do: {info['reason']}" if info.get('reason') else ""
-                rejected_lines.append(
-                    f"• Lệnh {side_label} **{msg_copy.get('stock', symbol)}** - Giá: **{msg_copy.get('price')}** - "
-                    f"KL: **{msg_copy.get('volume')}** - Trạng thái: **Từ chối ({info.get('orderStatus')})**{reason_text}"
-                )
-                logger.warning(
-                    f"[{symbol}] Loại bỏ lệnh {side_label} bị sàn từ chối sau đối soát: "
-                    f"OrderID={oid_str}, Price={msg_copy.get('price')}, Vol={msg_copy.get('volume')}, Info={info}"
-                )
-                continue
-            elif info and info.get('display_status'):
-                msg_copy['status'] = info['display_status']
+        if sig in detail_signals:
+            has_any_detail = True
+            is_item_rejected = (msg_copy.get('status') == 'Bị từ chối')
 
-        filtered_messages.append(msg_copy)
+            if oid:
+                oid_str = str(oid).strip()
+                info = order_status_map.get(oid_str)
+                if info and info.get('is_rejected'):
+                    is_item_rejected = True
+                    rejected_order_ids.add(oid_str)
+                    msg_copy['status'] = 'Bị từ chối'
+                    logger.warning(
+                        f"[{symbol}] Lệnh {side_label} bị sàn từ chối sau đối soát (đổi trạng thái -> Bị từ chối): "
+                        f"OrderID={oid_str}, Price={msg_copy.get('price')}, Vol={msg_copy.get('volume')}, Info={info}"
+                    )
+                elif info and info.get('display_status'):
+                    msg_copy['status'] = info['display_status']
+
+            if not is_item_rejected:
+                has_active_order = True
+
+        updated_messages.append(msg_copy)
 
     if rejected_order_ids and current_batch_order_nums:
         current_batch_order_nums[:] = [
             x for x in current_batch_order_nums if str(x).strip() not in rejected_order_ids
         ]
 
-    if rejected_lines:
-        warn_msg = (
-            f"⚠️ **Tài khoản {account} - Có {len(rejected_lines)} lệnh {side_label} {symbol} bị sàn SSI từ chối:**\n"
-            + "\n".join(rejected_lines)
-        )
-        send_message_telegram(user, MessageTypeEnum.OVERALL, warn_msg)
+    if not has_any_detail:
+        return [], False, False
 
-    has_valid_order = any(
-        isinstance(m, dict) and m.get('status_signal') in detail_signals
-        for m in filtered_messages
-    )
-    if not has_valid_order:
-        return [], False
-
-    return filtered_messages, True
+    return updated_messages, True, has_active_order
 
 
 def cancel_all_orders(user: User, user_name: str, account: str, symbol: str, request_url: str, session: str, asp_net_session: str, side: str):
@@ -1223,7 +1218,16 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                             else:
                                 error_msg = res_buy.get('error') if (res_buy and isinstance(res_buy, dict)) else "API không phản hồi"
                                 logger.info(f"Lệnh mua nhạy cảm handle_buy_service của {symbol} thất bại: {error_msg}")
-                                send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ Lệnh mua nhạy cảm cho {symbol} thất bại: {error_msg}")
+                                if isinstance(res_buy, dict) and res_buy.get('is_rejected'):
+                                    buy_messages.append({
+                                        'status_signal': SignalTelegramEnum.BUY_ORDER_DETAIL,
+                                        'stock': res_buy.get('symbol', symbol),
+                                        'price': round(res_buy.get('price', buy_order_attrs_send['price']), 2),
+                                        'volume': res_buy.get('volume', buy_order_attrs_send['volume']),
+                                        'status': 'Bị từ chối',
+                                    })
+                                else:
+                                    send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ Lệnh mua nhạy cảm cho {symbol} thất bại: {error_msg}")
                             
                             # 2. Luôn trừ khối lượng dự kiến để tránh dồn khối lượng (snowball) khi lỗi
                             volume -= int(volume_buy_sensitive)
@@ -1289,7 +1293,16 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                                         error_msg = res_buy.get('error') if (res_buy and isinstance(res_buy, dict)) else "API không phản hồi"
                                         msg_error = f"Lệnh mua lần thứ {i+1} cho {symbol} thất bại: {error_msg}"
                                         logger.error(f"Error: {msg_error}")
-                                        send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ {msg_error}")
+                                        if isinstance(res_buy, dict) and res_buy.get('is_rejected'):
+                                            buy_messages.append({
+                                                'status_signal': SignalTelegramEnum.BUY_ORDER_DETAIL,
+                                                'stock': res_buy.get('symbol', symbol),
+                                                'price': round(res_buy.get('price', price), 2),
+                                                'volume': res_buy.get('volume', volume_buy),
+                                                'status': 'Bị từ chối',
+                                            })
+                                        else:
+                                            send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ {msg_error}")
                                         volume -= int(volume_buy)
                                 else:
                                     logger.info(f"Bỏ qua lệnh mua lần thứ {i+1} của {symbol} do volume_buy < 100 ({volume_buy})")
@@ -1297,7 +1310,7 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                                 time.sleep(0.2)
                         else:
                             logger.info(f'Mã {symbol} đạt khối lượng tối đa hoặc volume < 100') 
-                            if not is_send_order_buy:
+                            if not is_send_order_buy and len(buy_messages) <= 1:
                                 msg_vol_err = (
                                     f"⚠️ Yêu cầu mua {symbol} không thành công: Mã {symbol} đã đạt khối lượng tối đa hoặc khối lượng quá nhỏ (< 100 CP).\n"
                                     f"• Đang nắm giữ: {int(stock_balance):,} CP\n"
@@ -1316,12 +1329,13 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                             redis_lock.release()
 
 
-                # Đối soát orderBook loại bỏ lệnh bị sàn/Sở từ chối trước khi gửi Telegram tổng hợp
-                if is_send_order_buy:
-                    buy_messages, is_send_order_buy = filter_rejected_orders_after_place(
+                # Đối soát orderBook cập nhật trạng thái lệnh ('Chưa khớp' / 'Bị từ chối') trước khi gửi Telegram tổng hợp
+                has_any_buy_detail = False
+                if is_send_order_buy or len(buy_messages) > 1:
+                    buy_messages, has_any_buy_detail, is_send_order_buy = filter_rejected_orders_after_place(
                         user, user_name, account, symbol, "MUA", buy_messages, current_batch_order_nums
                     )
-                if is_send_order_buy:
+                if has_any_buy_detail:
                     send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_buy, **buy_attrs)
                     send_telegram_message(user, MessageTypeEnum.ACT, status_signal=status_buy, **buy_attrs)             
                     send_telegram_message_batch(user, MessageTypeEnum.OVERALL, buy_messages)
@@ -1930,7 +1944,16 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                             else:
                                 error_msg = res_sell.get('error') if (res_sell and isinstance(res_sell, dict)) else "API không phản hồi"
                                 logger.info(f"Lệnh bán nhạy cảm handle_sell_service của {symbol} thất bại: {error_msg}")
-                                send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ Lệnh bán nhạy cảm cho {symbol} thất bại: {error_msg}")
+                                if isinstance(res_sell, dict) and res_sell.get('is_rejected'):
+                                    sell_messages.append({
+                                        'status_signal': SignalTelegramEnum.SELL_ORDER_DETAIL,
+                                        'stock': res_sell.get('symbol', symbol),
+                                        'price': round(res_sell.get('price', price), 2),
+                                        'volume': res_sell.get('volume', int(volume_sell_sensitive)),
+                                        'status': 'Bị từ chối',
+                                    })
+                                else:
+                                    send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ Lệnh bán nhạy cảm cho {symbol} thất bại: {error_msg}")
 
                         # Chia đều phần còn lại của volume to sell
                         number_to_order = min(int(number_order), volume // 100)
@@ -1984,7 +2007,16 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                                         error_msg = res_sell.get('error') if (res_sell and isinstance(res_sell, dict)) else "API không phản hồi"
                                         msg_error = f"Lệnh bán lần thứ {i+1} cho {symbol} thất bại: {error_msg}"
                                         logger.error(f"Error: {msg_error}")
-                                        send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ {msg_error}")
+                                        if isinstance(res_sell, dict) and res_sell.get('is_rejected'):
+                                            sell_messages.append({
+                                                'status_signal': SignalTelegramEnum.SELL_ORDER_DETAIL,
+                                                'stock': res_sell.get('symbol', symbol),
+                                                'price': round(res_sell.get('price', price), 2),
+                                                'volume': res_sell.get('volume', volume_sell_step),
+                                                'status': 'Bị từ chối',
+                                            })
+                                        else:
+                                            send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ {msg_error}")
                                 
                                 time.sleep(0.2)
                         if is_send_order_sell:
@@ -1995,12 +2027,13 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                 finally:
                     if redis_lock.owned():
                         redis_lock.release()
-                # Đối soát orderBook loại bỏ lệnh bị sàn/Sở từ chối trước khi gửi Telegram tổng hợp
-                if is_send_order_sell:
-                    sell_messages, is_send_order_sell = filter_rejected_orders_after_place(
+                # Đối soát orderBook cập nhật trạng thái lệnh ('Chưa khớp' / 'Bị từ chối') trước khi gửi Telegram tổng hợp
+                has_any_sell_detail = False
+                if is_send_order_sell or len(sell_messages) > 1:
+                    sell_messages, has_any_sell_detail, is_send_order_sell = filter_rejected_orders_after_place(
                         user, user_name, account, symbol, "BÁN", sell_messages, current_batch_order_nums
                     )
-                if is_send_order_sell:
+                if has_any_sell_detail:
                     send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_sell, **sell_attrs)
                     send_telegram_message(user, MessageTypeEnum.ACT, status_signal=status_sell, **sell_attrs)
                     send_telegram_message_batch(user, MessageTypeEnum.OVERALL, sell_messages)
@@ -2560,6 +2593,14 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                             else:
                                 error_msg = res_buy.get('error') if (res_buy and isinstance(res_buy, dict)) else "API không phản hồi"
                                 logger.info(f"[{symbol}] [Auto] Lệnh mua nhạy cảm handle_buy_service thất bại: {error_msg}")
+                                if isinstance(res_buy, dict) and res_buy.get('is_rejected'):
+                                    buy_messages.append({
+                                        'status_signal': SignalTelegramEnum.BUY_ORDER_DETAIL,
+                                        'stock': res_buy.get('symbol', symbol),
+                                        'price': round(res_buy.get('price', buy_order_attrs_send['price']), 2),
+                                        'volume': res_buy.get('volume', buy_order_attrs_send['volume']),
+                                        'status': 'Bị từ chối',
+                                    })
                         # Chia đều phần còn lại của volume to buy
                         number_order = min(number_order, volume // 100)
                         if volume >= 100 and number_order > 0:
@@ -2607,18 +2648,28 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                                     else:
                                         error_msg = res_buy.get('error') if (res_buy and isinstance(res_buy, dict)) else "API không phản hồi"
                                         logger.error(f"[{symbol}] [Auto] Error: lệnh mua lần thứ {i+1} hàm handle_buy_service thất bại: {error_msg}")
+                                        if isinstance(res_buy, dict) and res_buy.get('is_rejected'):
+                                            buy_messages.append({
+                                                'status_signal': SignalTelegramEnum.BUY_ORDER_DETAIL,
+                                                'stock': res_buy.get('symbol', symbol),
+                                                'price': round(res_buy.get('price', price), 2),
+                                                'volume': res_buy.get('volume', volume_buy),
+                                                'status': 'Bị từ chối',
+                                            })
                                 else:
                                     logger.info(f"[{symbol}] [Auto] Bỏ qua lệnh mua lần thứ {i+1} do volume_buy < 100 ({volume_buy})")
                                 volume -= volume_buy  
                 
-                        # Đợi 2s để SSI/Sở cập nhật trạng thái lệnh & vị thế mới, rồi đối soát trước khi gửi Telegram
-                        if is_send_order_buy:
-                            time.sleep(2)
-                            buy_messages, is_send_order_buy = filter_rejected_orders_after_place(
+                        # Đợi 2s để SSI/Sở cập nhật trạng thái lệnh & vị thế mới, rồi đối soát cập nhật trạng thái ('Chưa khớp' / 'Bị từ chối')
+                        has_any_buy_detail = False
+                        if is_send_order_buy or len(buy_messages) > 1:
+                            if is_send_order_buy:
+                                time.sleep(2)
+                            buy_messages, has_any_buy_detail, is_send_order_buy = filter_rejected_orders_after_place(
                                 user, user_name, account, symbol, "MUA", buy_messages, current_batch_order_nums
                             )
                         # Send telegram tổng hợp khi thực hiện đặt xong các lệnh mua
-                        if is_send_order_buy:
+                        if has_any_buy_detail:
                             send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_buy, **buy_attrs)              
                             send_telegram_message_batch(user, MessageTypeEnum.OVERALL, buy_messages)
                         # Send telegram hành động
@@ -3246,7 +3297,16 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                         else:
                             error_msg = res_sell.get('error') if (res_sell and isinstance(res_sell, dict)) else "API không phản hồi"
                             logger.info(f"[{symbol}] [Auto] Lệnh bán nhạy cảm handle_sell_service thất bại: {error_msg}")
-                            send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ Lệnh bán nhạy cảm cho {symbol} thất bại: {error_msg}")
+                            if isinstance(res_sell, dict) and res_sell.get('is_rejected'):
+                                sell_messages.append({
+                                    'status_signal': SignalTelegramEnum.SELL_ORDER_DETAIL,
+                                    'stock': res_sell.get('symbol', symbol),
+                                    'price': round(res_sell.get('price', sell_order_attrs_send['price']), 2),
+                                    'volume': res_sell.get('volume', sell_order_attrs_send['volume']),
+                                    'status': 'Bị từ chối',
+                                })
+                            else:
+                                send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ Lệnh bán nhạy cảm cho {symbol} thất bại: {error_msg}")
                 # Chia đều phần còn lại của volume to sell
                 if volume >= 100:
                     number_to_order = min(int(number_order), volume // 100)
@@ -3298,16 +3358,27 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                                     error_msg = res_sell.get('error') if (res_sell and isinstance(res_sell, dict)) else "API không phản hồi"
                                     msg_error = f"Lệnh bán lần thứ {i+1} cho {symbol} thất bại: {error_msg}"
                                     logger.error(f"[{symbol}] [Auto] Error: {msg_error}")
-                                    send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ {msg_error}")
+                                    if isinstance(res_sell, dict) and res_sell.get('is_rejected'):
+                                        sell_messages.append({
+                                            'status_signal': SignalTelegramEnum.SELL_ORDER_DETAIL,
+                                            'stock': res_sell.get('symbol', symbol),
+                                            'price': round(res_sell.get('price', price), 2),
+                                            'volume': res_sell.get('volume', volume_sell_step),
+                                            'status': 'Bị từ chối',
+                                        })
+                                    else:
+                                        send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ {msg_error}")
                             time.sleep(0.2)
-                # Đợi 2s để SSI/Sở cập nhật trạng thái lệnh, sau đó đối soát loại bỏ lệnh bị từ chối trước khi gửi Telegram
-                if is_send_order_sell:
-                    time.sleep(2)
-                    sell_messages, is_send_order_sell = filter_rejected_orders_after_place(
+                # Đợi 2s để SSI/Sở cập nhật trạng thái lệnh, sau đó đối soát cập nhật trạng thái ('Chưa khớp' / 'Bị từ chối')
+                has_any_sell_detail = False
+                if is_send_order_sell or len(sell_messages) > 1:
+                    if is_send_order_sell:
+                        time.sleep(2)
+                    sell_messages, has_any_sell_detail, is_send_order_sell = filter_rejected_orders_after_place(
                         user, user_name, account, symbol, "BÁN", sell_messages, current_batch_order_nums
                     )
                 # Send telegram tổng hợp khi thực hiện đặt xong các lệnh bán
-                if is_send_order_sell:
+                if has_any_sell_detail:
                     if status_sell == SignalTelegramEnum.TAKEPROFIT: 
                         send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_sell, **sell_take_profit) 
                         send_telegram_message(user, MessageTypeEnum.ACT, status_signal=status_sell, **sell_take_profit) 

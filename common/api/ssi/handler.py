@@ -319,7 +319,12 @@ def _place(user_account, trade_account, symbol, price, volume, ref_id, side):
         return {
             "error": f"Lệnh bị sàn từ chối ({order_status}): {reject_msg}",
             "rc": 400,
+            "is_rejected": True,
             "order_status": order_status,
+            "symbol": symbol,
+            "price": float(price),
+            "volume": int(volume),
+            "status": "Bị từ chối",
         }
 
     order_num = _first(data, "orderId", "orderNo", "uniqueID") or _first(res, "orderId", "orderNo", "uniqueID")
@@ -611,7 +616,7 @@ def handle_check_orders_status(user_account, trade_account, order_nums):
 
         is_rejected = (order_status in REJECTED_ORDER_STATUSES) and (o_filled <= 0)
         if is_rejected:
-            display_status = "Từ chối"
+            display_status = "Bị từ chối"
         elif o_filled > 0 and ((o_qty > 0 and o_filled >= o_qty) or order_status in ("FF", "FILLED", "KHOP_HET")):
             display_status = "Đã khớp"
         elif o_filled > 0:

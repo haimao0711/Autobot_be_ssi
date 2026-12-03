@@ -240,6 +240,8 @@ class SSIHandlerTest(TestCase):
         }
         res = handler.handle_buy_service("u", "0901351", "", "FPT", "", "", 44.2, 100, "ref1")
         self.assertIsNone(res.get("order_num"))
+        self.assertTrue(res.get("is_rejected"))
+        self.assertEqual(res.get("status"), "Bị từ chối")
         self.assertIn("RJ", res.get("error", ""))
         self.assertIn("Không đủ sức mua", res.get("error", ""))
 
@@ -283,6 +285,7 @@ class SSIHandlerTest(TestCase):
         self.assertFalse(status_map["ORD_OK"]["is_rejected"])
         self.assertEqual(status_map["ORD_OK"]["display_status"], "Chưa khớp")
         self.assertTrue(status_map["ORD_RJ"]["is_rejected"])
+        self.assertEqual(status_map["ORD_RJ"]["display_status"], "Bị từ chối")
         self.assertEqual(status_map["ORD_RJ"]["reason"], "Vượt sức mua")
         self.assertFalse(status_map["ORD_FF"]["is_rejected"])
         self.assertEqual(status_map["ORD_FF"]["display_status"], "Đã khớp")
