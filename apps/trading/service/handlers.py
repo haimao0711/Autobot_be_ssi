@@ -268,7 +268,7 @@ def execute_action_with_retry(action_func, *args, max_retry=3, retry_delay=2, ac
 
 
 
-def update_buy_order(user_name: str, account: str, symbol: str, request_url: str, session: str, asp_net_session: str, side: str, step_price: float, limited_price: float, times_update: int):
+def update_buy_order(user_name: str, account: str, symbol: str, request_url: str, session: str, asp_net_session: str, side: str, step_price: float, limited_price: float, times_update: int, user: User = None):
     logger.info(f'Bắt đầu chạy hàm update lệnh mua {symbol} ' )    
     tz = pytz.timezone("Asia/Ho_Chi_Minh")
     start_time_update = datetime.now(tz).strftime("%H:%M:%S ngày %d-%m-%Y")
@@ -332,15 +332,16 @@ def update_buy_order(user_name: str, account: str, symbol: str, request_url: str
                     else:
                         error_msg = f'⚠️ {symbol}: Lỗi API không thể cập nhật giá lệnh mua {order_num}.'
                         logger.error(error_msg)
-                        send_message_telegram(user, MessageTypeEnum.OVERALL, error_msg)
+                        if user:
+                            send_message_telegram(user, MessageTypeEnum.OVERALL, error_msg)
                 
             # Nếu update_price vượt quá limited_price thì handle cancel order
                 else:
                     logger.info(f'Huy lenh vi gia update: {update_price} da toi limited: {limited_price}')
-                    # Sử dụng helper execute_action_with_retry
+                    # Sử dụng helper execute_action_with_retry, truyền đủ trade_account=account
                     res_cancel_order = execute_action_with_retry(
                         handle_cancel_order_service,
-                        user_name, request_url, session, '', order_num, ref_id,
+                        user_name, request_url, session, '', order_num, ref_id, account,
                         action_name="Cancel Buy Order (Limit Reached)"
                     )
                     
@@ -359,7 +360,8 @@ def update_buy_order(user_name: str, account: str, symbol: str, request_url: str
                     else:
                         error_msg = f'⚠️ {symbol}: Lỗi API không thể hủy lệnh mua {order_num} khi vượt giới hạn giá.'
                         logger.error(error_msg)
-                        send_message_telegram(user, MessageTypeEnum.OVERALL, error_msg)
+                        if user:
+                            send_message_telegram(user, MessageTypeEnum.OVERALL, error_msg)
             except Exception as e:
                 logger.info(f"[ERROR] Lỗi khi xử lý order {order_num}: {e}")
     else:
@@ -444,20 +446,25 @@ def cancel_buy_order(user: User,user_name: str, account: str, symbol: str, reque
         if has_success_detail:
             send_telegram_message_batch(user, MessageTypeEnum.OVERALL, message_buy_cancel)
             send_telegram_message_batch(user, MessageTypeEnum.ACT, message_buy_cancel)
+        else:
+            msg_fail = f'⚠️ **{symbol}**: Yêu cầu hủy lệnh mua ({reason}) thất bại trên sàn SSI. Vui lòng kiểm tra lại lệnh đang chờ!'
+            logger.error(msg_fail)
+            send_message_telegram(user, MessageTypeEnum.OVERALL, msg_fail)
+            send_message_telegram(user, MessageTypeEnum.ACT, msg_fail)
             
         logger.info(f'Kết thúc chạy hàm cancel lệnh mua {symbol} ' )
         return all_success
     else:
         logger.info(f'Không có danh sách chưa khớp to cancel buy {symbol}')  
         # Thông báo cho người dùng lý do dừng nếu có lý do cụ thể và không phải là dọn dẹp định kỳ
-        if reason and reason not in ['Hủy các lệnh mua còn sót lại', 'Đảm bảo hết lệnh còn đặt khi kết thúc mỗi vòng mua']:
+        if reason and reason not in ['Hủy các lệnh mua còn sót lại', 'Đảm bảo hết lệnh còn đặt khi kết thúc mỗi vòng mua', 'Dọn dẹp lệnh mua sau phiên trade']:
             msg_notify = f'🔔 **{symbol}**: {reason} (Không còn lệnh PENDING để hủy)'
             send_message_telegram(user, MessageTypeEnum.OVERALL, msg_notify)
             send_message_telegram(user, MessageTypeEnum.ACT, msg_notify)
         logger.info(f'Kết thúc chạy hàm cancel lệnh mua {symbol} ' )
         return True
 
-def update_sell_order(user_name: str, account: str, symbol: str, request_url: str, session: str, asp_net_session: str, side: str, step_price: float, limited_price: float, times_update: int):
+def update_sell_order(user_name: str, account: str, symbol: str, request_url: str, session: str, asp_net_session: str, side: str, step_price: float, limited_price: float, times_update: int, user: User = None):
     logger.info(f'Bắt đầu chạy hàm update lệnh bán {symbol} ' )      
     tz = pytz.timezone("Asia/Ho_Chi_Minh")
     time_now  = datetime.now(tz)
@@ -524,12 +531,15 @@ def update_sell_order(user_name: str, account: str, symbol: str, request_url: st
                             'status': 'Chưa khớp'
                         })
                     else:
-                        logger.error(f"⚠️ {symbol}: Lỗi API không thể cập nhật giá lệnh bán {order_num}.")
+                        error_msg = f"⚠️ {symbol}: Lỗi API không thể cập nhật giá lệnh bán {order_num}."
+                        logger.error(error_msg)
+                        if user:
+                            send_message_telegram(user, MessageTypeEnum.OVERALL, error_msg)
                 else:
                     logger.info(f'Huy lenh vi gia update: {update_price} da toi limited: {limited_price}')
                     res_cancel_order = execute_action_with_retry(
                         handle_cancel_order_service,
-                        user_name, request_url, session, '', order_num, ref_id,
+                        user_name, request_url, session, '', order_num, ref_id, account,
                         action_name="Cancel Sell Order (Limit Reached)"
                     )
                     
@@ -542,7 +552,10 @@ def update_sell_order(user_name: str, account: str, symbol: str, request_url: st
                             'status': 'Đã hủy'
                         })
                     else:
-                        logger.error(f"⚠️ {symbol}: Lỗi API không thể hủy lệnh bán {order_num} khi vượt giới hạn giá.")
+                        error_msg = f"⚠️ {symbol}: Lỗi API không thể hủy lệnh bán {order_num} khi vượt giới hạn giá."
+                        logger.error(error_msg)
+                        if user:
+                            send_message_telegram(user, MessageTypeEnum.OVERALL, error_msg)
             except Exception as e:
                 logger.error(f"Lỗi khi xử lý sửa lệnh đơn lẻ {symbol}: {e}")
     else: 
@@ -625,9 +638,23 @@ def cancel_sell_order(user: User, user_name: str, account: str, symbol: str, req
         if has_success_detail:
             send_telegram_message_batch(user, MessageTypeEnum.OVERALL, message_cancel)
             send_telegram_message_batch(user, MessageTypeEnum.ACT, message_cancel)
+        else:
+            msg_fail = f'⚠️ **{symbol}**: Yêu cầu hủy lệnh bán ({reason}) thất bại trên sàn SSI. Vui lòng kiểm tra lại lệnh đang chờ!'
+            logger.error(msg_fail)
+            send_message_telegram(user, MessageTypeEnum.OVERALL, msg_fail)
+            send_message_telegram(user, MessageTypeEnum.ACT, msg_fail)
         return all_success
     else:
-        logger.info(f'Không có danh sách chưa khớp to cancel sell {symbol}')  
+        logger.info(f'Không có danh sách chưa khớp to cancel sell {symbol}')
+        if reason and reason not in [
+            'Hủy các lệnh bán còn sót lại',
+            'Đảm bảo hết lệnh còn đặt khi kết thúc mỗi vòng bán',
+            'Dọn dẹp lệnh bán sau phiên trade',
+            'Hết thời gian đặt lệnh bán tay',
+        ]:
+            msg_notify = f'🔔 **{symbol}**: {reason} (Không còn lệnh PENDING để hủy)'
+            send_message_telegram(user, MessageTypeEnum.OVERALL, msg_notify)
+            send_message_telegram(user, MessageTypeEnum.ACT, msg_notify)
         return True
 
 def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_account: Account, stock_id: str, limit_number_stocks: int, limit_total_market_value: int, request_buy: bool, request_sell: bool, is_use_chart_action: bool):
@@ -1313,7 +1340,7 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                         
                         times_update = i + 1
                         message_update, new_order_nums = update_buy_order(user_name, account, symbol, request_url, session, asp_net_session, "B", 
-                                                            step_price, limited_price_to_buy, times_update)
+                                                            step_price, limited_price_to_buy, times_update, user=user)
                         if new_order_nums:
                             current_batch_order_nums.extend(new_order_nums)
                             
@@ -1941,29 +1968,31 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                             logger.warning(f"Lỗi trong vòng lặp chờ bán tay {symbol}: {loop_e}")
                             # Tiếp tục chờ nếu có lỗi nhỏ trong check status
 
+                    if should_break_loop:
+                        break
+
                     # Download data once per modification iteration (not every 10s)
-                    if not should_break_loop:
-                        try:
-                            vnindex_data_trading_tmp, vnindex_data_following_tmp, stock_data_trading_tmp, stock_data_following_tmp = download_data(
-                                stock=stock, 
-                                vnindex_stock=vnindex_stock, 
-                                trading_chart_type=trading_chart_type_sell, 
-                                following_chart_type=following_chart_type_sell
-                            )
+                    try:
+                        vnindex_data_trading_tmp, vnindex_data_following_tmp, stock_data_trading_tmp, stock_data_following_tmp = download_data(
+                            stock=stock, 
+                            vnindex_stock=vnindex_stock, 
+                            trading_chart_type=trading_chart_type_sell, 
+                            following_chart_type=following_chart_type_sell
+                        )
+                        
+                        if stock_data_trading_tmp is not None and not stock_data_trading_tmp.empty:
+                            last_row_tmp = stock_data_trading_tmp.iloc[-1]
+                            close_last_row_tmp = last_row_tmp.get('close', 0)
+                            open_last_row_tmp = last_row_tmp.get('open', 0)
                             
-                            if stock_data_trading_tmp is not None and not stock_data_trading_tmp.empty:
-                                last_row_tmp = stock_data_trading_tmp.iloc[-1]
-                                close_last_row_tmp = last_row_tmp.get('close', 0)
-                                open_last_row_tmp = last_row_tmp.get('open', 0)
-                                
-                                start_price_tmp = round_up_to_unit(open_last_row_tmp, close_last_row_tmp, step_price)
-                                price_current = close_last_row_tmp
-                                
-                                limited_price_to_sell = start_price + add_price_sell - slippage_sell
-                            else:
-                                logger.info(f"Không lấy được dữ liệu mới để tính lại giá cho {symbol}. Tiếp tục sử dụng giá cũ.")
-                        except Exception as data_e:
-                            logger.warning(f"Lỗi tải dữ liệu trong quá trình sửa lệnh {symbol}: {data_e}")
+                            start_price_tmp = round_up_to_unit(open_last_row_tmp, close_last_row_tmp, step_price)
+                            price_current = close_last_row_tmp
+                            
+                            limited_price_to_sell = start_price + add_price_sell - slippage_sell
+                        else:
+                            logger.info(f"Không lấy được dữ liệu mới để tính lại giá cho {symbol}. Tiếp tục sử dụng giá cũ.")
+                    except Exception as data_e:
+                        logger.warning(f"Lỗi tải dữ liệu trong quá trình sửa lệnh {symbol}: {data_e}")
                 
                     if is_matched_all:
                         logger.info(f"[{symbol}] Tất cả lệnh bán tay đã khớp, bỏ qua sửa lệnh.")
@@ -1971,7 +2000,7 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
 
                     status_sell = SignalTelegramEnum.SELL_SUCCESS
                     times_update = i + 1
-                    message_update, new_order_nums = update_sell_order(user_name, account, symbol, request_url, session, asp_net_session, "S", step_price, limited_price_to_sell, times_update)
+                    message_update, new_order_nums = update_sell_order(user_name, account, symbol, request_url, session, asp_net_session, "S", step_price, limited_price_to_sell, times_update, user=user)
                     if new_order_nums:
                         current_batch_order_nums.extend(new_order_nums)
                         
@@ -2693,6 +2722,8 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                             should_break_loop = True
                             break  # thoát vòng kiểm tra, không update nữa
                     
+                    if should_break_loop:
+                        break
                     if is_matched_all:
                         logger.info(f"[{symbol}] Đã khớp hết, chuyển thẳng đến phần tổng kết.")
                         break
@@ -2700,7 +2731,7 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                     times_update = i + 1
                     message_update, new_order_nums = update_buy_order(
                         user_name, account, symbol, request_url, session, asp_net_session, "B",
-                        step_price, limited_price_to_buy, times_update
+                        step_price, limited_price_to_buy, times_update, user=user
                     )
                     if new_order_nums:
                         current_batch_order_nums.extend(new_order_nums)
@@ -3092,13 +3123,13 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                         sensitive_percentage = trading_config.stock_config_percent_sensitive_sell
                         volume_sell_sensitive = round_to_nearest_hundred(float(volume) * sensitive_percentage)
                         volume_sell_sensitive = volume_sell_sensitive if volume_sell_sensitive >= 100 else 100                        
+                        ref_id_sens = f"{user_name}.I.test.{int(time.time()*1000)}"
                         sell_order_attrs_send = {
                             'stock': symbol,
-                            # 'price': round(float(low_last_row + add_price_sell), 2) if round(float(low_last_row + add_price_sell), 2) < ceil_price else round(ceil_price, 2) , 
                             'price': round_to_unit(price_set_sell, step_price), 
                             'volume': int(volume_sell_sensitive)
                         }
-                        res_sell = handle_sell_service(user_name, account, request_url, symbol, session, asp_net_session, sell_order_attrs_send['price'],  sell_order_attrs_send['volume'], ref_id)
+                        res_sell = handle_sell_service(user_name, account, request_url, symbol, session, asp_net_session, sell_order_attrs_send['price'],  sell_order_attrs_send['volume'], ref_id_sens)
                         logger.info(f"[{symbol}] [Auto] KẾT QUẢ GỌI handle_sell_service (Lệnh bán nhạy cảm): {res_sell}")
                         if res_sell and res_sell.get('order_num'):
                             is_send_order_sell = True
@@ -3117,10 +3148,11 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                         else:
                             error_msg = res_sell.get('error') if (res_sell and isinstance(res_sell, dict)) else "API không phản hồi"
                             logger.info(f"[{symbol}] [Auto] Lệnh bán nhạy cảm handle_sell_service thất bại: {error_msg}")
+                            send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ Lệnh bán nhạy cảm cho {symbol} thất bại: {error_msg}")
                 # Chia đều phần còn lại của volume to sell
                 if volume >= 100:
-                    number_order = min(number_order, volume // 100)
-                    if number_order > 0:
+                    number_to_order = min(int(number_order), volume // 100)
+                    if number_to_order > 0:
                         used_sell_prices = set()
                         if is_send_order_sell and 'sell_order_sensitive_attrs' in locals():
                             used_sell_prices.add(sell_order_sensitive_attrs.get('price'))
@@ -3129,42 +3161,48 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                             base_start_price=price_set_sell,
                             add_price=add_price_sell,
                             step_price=step_price,
-                            count=int(number_order),
+                            count=number_to_order,
                             side="S",
                             max_price=ceil_price,
                             existing_prices=used_sell_prices
                         )
 
-                        for i in range(int(number_order)):
-                            divisor = number_order - i
-                            if i != int(number_order) - 1:
-                                volume_sell = round_to_nearest_hundred(volume / divisor)
+                        for i in range(number_to_order):
+                            divisor = number_to_order - i
+                            if i != number_to_order - 1:
+                                volume_sell_step = round_to_nearest_hundred(volume / divisor)
                             else:
-                                volume_sell = round_to_nearest_hundred(volume / divisor) if volume % 100 != 0 else int(volume)
-                            volume -= volume_sell
+                                volume_sell_step = round_to_nearest_hundred(volume) if volume % 100 != 0 else int(volume)
                             # Gửi các lệnh sell sử dụng round_to_unit
-                            ref_id = f"{user_name}.I.test.{int(time.time()*1000)}"
+                            ref_id_step = f"{user_name}.I.test.{int(time.time()*1000)}"
                             price = ladder_prices[i] if i < len(ladder_prices) else round_to_unit(price_set_sell + add_price_sell + i*step_price, step_price)
                             if price > ceil_price:
                                 price = round(ceil_price, 2)
-                        if volume_sell >= 100:
-                            res_sell = handle_sell_service(user_name, account, request_url, symbol, session, asp_net_session, price,  volume_sell, ref_id)
-                            logger.info(f"[{symbol}] [Auto] KẾT QUẢ GỌI handle_sell_service (Lệnh bán lần {i+1}): {res_sell}")
-                            if res_sell and res_sell.get('order_num'):
-                                is_send_order_sell = True
-                                sell_order_details_attrs = {
-                                    'stock': res_sell['symbol'],
-                                    'price': round(res_sell['price'], 2),
-                                    'volume': res_sell['volume'],
-                                    'status': res_sell['status'],
-                                }                
-                                sell_messages.append({'status_signal': SignalTelegramEnum.SELL_ORDER_DETAIL,
-                                                    **sell_order_details_attrs })
-                                current_batch_order_nums.append(res_sell['order_num'])
-                                logger.info(f"[{symbol}] [Auto] Đặt lệnh bán lần {i+1} THÀNH CÔNG -> OrderID: {res_sell.get('order_num')}")
-                            else:
-                                error_msg = res_sell.get('error') if (res_sell and isinstance(res_sell, dict)) else "API không phản hồi"
-                                logger.info(f"[{symbol}] [Auto] Lệnh bán lần thứ {i+1} hàm handle_sell_service thất bại: {error_msg}")
+                            if volume_sell_step >= 100:
+                                logger.info(f"[{symbol}] [Auto] Thực hiện lệnh bán lần thứ {i+1}/{number_to_order}: Price={price}, Volume={volume_sell_step}, RefID={ref_id_step}")
+                                res_sell = handle_sell_service(user_name, account, request_url, symbol, session, asp_net_session, price, volume_sell_step, ref_id_step)
+                                logger.info(f"[{symbol}] [Auto] KẾT QUẢ GỌI handle_sell_service (Lệnh bán lần {i+1}): {res_sell}")
+                                if res_sell and res_sell.get('order_num'):
+                                    is_send_order_sell = True
+                                    sell_order_details_attrs = {
+                                        'stock': res_sell['symbol'],
+                                        'price': round(res_sell['price'], 2),
+                                        'volume': res_sell['volume'],
+                                        'status': res_sell['status'],
+                                    }
+                                    sell_messages.append({'status_signal': SignalTelegramEnum.SELL_ORDER_DETAIL,
+                                                        **sell_order_details_attrs })
+                                    volume -= int(res_sell['volume'])
+                                    current_batch_order_nums.append(res_sell['order_num'])
+                                    logger.info(f"[{symbol}] [Auto] Đặt lệnh bán lần {i+1} THÀNH CÔNG -> OrderID: {res_sell.get('order_num')}")
+                                else:
+                                    error_msg = res_sell.get('error') if (res_sell and isinstance(res_sell, dict)) else "API không phản hồi"
+                                    msg_error = f"Lệnh bán lần thứ {i+1} cho {symbol} thất bại: {error_msg}"
+                                    logger.error(f"[{symbol}] [Auto] Error: {msg_error}")
+                                    send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ {msg_error}")
+                            time.sleep(0.2)
+                        # Đợi 2s sau khi đặt xong để SSI cập nhật trạng thái lệnh/vị thế
+                        time.sleep(2)
                 # Send telegram tổng hợp khi thực hiện đặt xong các lệnh bán
                 if is_send_order_sell:
                     if status_sell == SignalTelegramEnum.TAKEPROFIT: 
@@ -3227,12 +3265,14 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                             should_break_loop = True
                             break
                             
+                    if should_break_loop:
+                        break
                     if is_matched_all:
                         logger.info(f"[{symbol}] Tất cả lệnh bán đã khớp, chuyển thẳng đến phần tổng kết.")
                         break
 
                     times_update = i + 1
-                    message_update, new_order_nums = update_sell_order(user_name, account, symbol, request_url, session, asp_net_session, "S", step_price, limited_price_to_sell, times_update)
+                    message_update, new_order_nums = update_sell_order(user_name, account, symbol, request_url, session, asp_net_session, "S", step_price, limited_price_to_sell, times_update, user=user)
                     if new_order_nums:
                         current_batch_order_nums.extend(new_order_nums)
                         
