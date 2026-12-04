@@ -1296,6 +1296,14 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                             send_message_telegram(user, MessageTypeEnum.ACT, msg_over_pp)
                             return
 
+                        # Chốt kiểm tra lại khung giờ mua ngay trước khi gửi lệnh đầu tiên lên sàn
+                        if not is_valid_time_to_buy(following_config):
+                            msg_time_buy = f"⚠️ Đã vượt khung giờ mua mã {symbol}, hủy đặt lệnh mua tay!"
+                            logger.info(msg_time_buy)
+                            send_message_telegram(user, MessageTypeEnum.OVERALL, msg_time_buy)
+                            send_message_telegram(user, MessageTypeEnum.ACT, msg_time_buy)
+                            return
+
                         total_planned = len(planned_orders)
                         for idx, plan in enumerate(planned_orders):
                             price = plan['price']
@@ -1944,6 +1952,14 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                         msg_lock = f"⚠️ {symbol}: Quá giờ chờ quyền đặt lệnh (Lock) cho tài khoản {account}. Bỏ qua lượt bán tay này."
                         logger.warning(msg_lock)
                         send_message_telegram(user, MessageTypeEnum.OVERALL, msg_lock)
+                        return
+
+                    # Chốt kiểm tra lại khung giờ bán ngay trước khi gửi lệnh đầu tiên lên sàn
+                    if not is_valid_time_to_sell(following_config):
+                        msg_time_sell = f"⚠️ Đã vượt khung giờ bán mã {symbol}, hủy đặt lệnh bán tay!"
+                        logger.info(msg_time_sell)
+                        send_message_telegram(user, MessageTypeEnum.OVERALL, msg_time_sell)
+                        send_message_telegram(user, MessageTypeEnum.ACT, msg_time_sell)
                         return
 
                     if volume >= 100:
@@ -2629,6 +2645,13 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                                 send_message_telegram(user, MessageTypeEnum.OVERALL, msg_over_pp)
                                 send_message_telegram(user, MessageTypeEnum.ACT, msg_over_pp)
                                 buy_messages = []
+                            elif not is_valid_time_to_buy(following_config):
+                                # Chốt kiểm tra lại khung giờ mua ngay trước khi gửi lệnh đầu tiên lên sàn
+                                msg_time_buy = f"⚠️ Đã vượt khung giờ mua mã {symbol}, hủy đặt lệnh mua tự động!"
+                                logger.info(msg_time_buy)
+                                send_message_telegram(user, MessageTypeEnum.OVERALL, msg_time_buy)
+                                send_message_telegram(user, MessageTypeEnum.ACT, msg_time_buy)
+                                buy_messages = []
                             else:
                                 total_planned = len(planned_orders)
                                 for idx, plan in enumerate(planned_orders):
@@ -3217,6 +3240,14 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
             is_send_order_sell = False   
 
             if status_sell in [SignalTelegramEnum.SELL_SUCCESS, SignalTelegramEnum.TAKEPROFIT]:
+                # Chốt kiểm tra lại khung giờ bán ngay trước khi gửi lệnh đầu tiên lên sàn
+                if not is_valid_time_to_sell(following_config):
+                    msg_time_sell = f"⚠️ Đã vượt khung giờ bán mã {symbol}, hủy đặt lệnh bán tự động!"
+                    logger.info(msg_time_sell)
+                    send_message_telegram(user, MessageTypeEnum.OVERALL, msg_time_sell)
+                    send_message_telegram(user, MessageTypeEnum.ACT, msg_time_sell)
+                    return
+
                 logger.info(f'bắt đầu đặt lệnh sell {symbol} (Đã có lock từ đầu)')                
                 timezone = pytz.timezone('Asia/Ho_Chi_Minh')
                 round_start_time_str = datetime.now(timezone).strftime("%H:%M:%S")
