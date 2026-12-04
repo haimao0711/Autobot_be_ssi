@@ -965,6 +965,8 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                 try:
                     configuration = ConfigurationServices.get_user_configuration_by_stock_symbol(user=user, stock_symbol=symbol)
                     overview_config = configuration.get("overview_config", {})
+                    if configuration.get("following_config"):
+                        following_config = configuration.get("following_config")
                     is_buy_hand = overview_config.is_buy_hand
                     logger.info(f'check is_buy_hand overview_config {symbol}: {is_buy_hand}')
                 except Exception as e:
@@ -977,6 +979,11 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                     logger.info(f'Dừng mua tay cổ phiếu {symbol}: {is_buy_hand}')
                     message_stop_buy = 'Đã yêu cầu ngừng mua tay'
                     break  # Thoát khỏi vòng while và tiếp tục đoạn code phía sau
+
+                if not is_valid_time_to_buy(following_config):
+                    logger.info(f'Dừng mua tay theo chart cổ phiếu {symbol} do đã vượt khung giờ mua.')
+                    message_stop_buy = 'Đã vượt khung giờ mua'
+                    break
 
                 # Kiểm tra điều kiện mua chỉ mỗi 60 giây một lần
                 now = datetime.now()
@@ -1715,6 +1722,8 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                 try:
                     configuration = ConfigurationServices.get_user_configuration_by_stock_symbol(user=user, stock_symbol=symbol)
                     overview_config = configuration.get("overview_config", {})
+                    if configuration.get("following_config"):
+                        following_config = configuration.get("following_config")
                     is_sell_hand = overview_config.is_sell_hand
                     logger.info(f'check is_sell_hand overview_config {symbol} : {is_sell_hand}')
                 except Exception as e:
@@ -1727,6 +1736,11 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                     logger.info(f'Dừng bán tay cổ phiếu {symbol} : {is_sell_hand}')
                     message_stop_sell = 'Yêu cầu dừng bán tay'
                     break  # Thoát khỏi vòng while và tiếp tục đoạn code phía sau
+
+                if not is_valid_time_to_sell(following_config):
+                    logger.info(f'Dừng bán tay theo chart cổ phiếu {symbol} do đã vượt khung giờ bán.')
+                    message_stop_sell = 'Đã vượt khung giờ bán'
+                    break
             
                 # Kiểm tra điều kiện bán chỉ mỗi 60 giây một lần
                 now = datetime.now()
@@ -3125,7 +3139,12 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                 start_time = datetime.now()
                 end_time = start_time + timedelta(hours=1)
                 status_sell = SignalTelegramEnum.TAKE_PROFIT_FAILED
+                is_exceeded_sell_time = False
                 while datetime.now() < end_time:
+                    if not is_valid_time_to_sell(following_config):
+                        logger.info(f'Dừng theo dõi chốt lời theo chart cho {symbol} do đã vượt khung giờ bán.')
+                        is_exceeded_sell_time = True
+                        break
                     # Tải dữ liệu lần 1
                     vnindex_data_trading, vnindex_data_following, stock_data_trading, stock_data_following = download_data(
                         stock=stock, 
@@ -3193,7 +3212,10 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                     time.sleep(30)
                 
                 if not is_trading_take_profit:
-                    message_timeout_take_profit = f'Đã hết thời gian chờ chốt lời (1 tiếng) cho {symbol}. Hủy theo dõi chốt lời đợt này.'
+                    if is_exceeded_sell_time:
+                        message_timeout_take_profit = f'Đã vượt khung giờ bán cho {symbol}. Hủy theo dõi chốt lời đợt này.'
+                    else:
+                        message_timeout_take_profit = f'Đã hết thời gian chờ chốt lời (1 tiếng) cho {symbol}. Hủy theo dõi chốt lời đợt này.'
                     send_message_telegram(user, MessageTypeEnum.OVERALL, message_timeout_take_profit)
                     send_message_telegram(user, MessageTypeEnum.ACT, message_timeout_take_profit)  
             else:
