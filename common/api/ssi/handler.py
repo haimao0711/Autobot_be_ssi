@@ -16,6 +16,7 @@ from common.api.ssi.client import SSIAuthError
 from common.api.ssi.constants import (
     CHANNEL_ID,
     ENDPOINT_TRADING_ACCOUNT_BALANCE,
+    ENDPOINT_TRADING_MAX_BUY_SELL,
     ENDPOINT_TRADING_ORDER,
     ENDPOINT_TRADING_ORDER_BOOK,
     ENDPOINT_TRADING_POSITION,
@@ -803,6 +804,102 @@ def handle_cash_balance_service(user_account, trade_account, url, session, asp_n
         "cash_available": purchasing_power,
     }
     return result
+
+
+def handle_max_buy_qty_service(user_account, trade_account, symbol, price, cash_available_fallback=None):
+    """Lấy khối lượng mua tối đa thực tế theo từng mã từ SSI GET /api/v3/trading/maxBuySell.
+
+    - Ưu tiên dùng `maxBuyQty` do SSI trả về (đã tính đủ tỷ lệ ký quỹ margin riêng của mã + phí).
+    - Nếu API `maxBuySell` lỗi hoặc không trả `maxBuyQty`, tự động fallback sang tính từ
+      `cash_available` (VND) chia cho `price_vnd * 1.003` (có đệm 0.3% phí giao dịch).
+    - Luôn làm tròn xuống bội số 100 cổ phiếu.
+    """
+    price_vnd = _to_vnd(price)
+    account = None
+    try:
+        account = _account(user_account, trade_account)
+        if price_vnd > 0:
+            params = {
+                "accountNo": account.account_num,
+                "symbol": str(symbol).upper(),
+                "price": _price_str(price),
+            }
+            res = ssi_client.send_request(
+                account,
+                method="GET",
+                path=ENDPOINT_TRADING_MAX_BUY_SELL,
+                params=params,
+                need_signature=False,
+            )
+            if isinstance(res, dict) and _ok(res):
+                containers = [
+                    res.get("data") if isinstance(res.get("data"), dict) else None,
+                    res.get("result") if isinstance(res.get("result"), dict) else None,
+                    res,
+                ]
+                raw_qty = None
+                pp = None
+                margin_ratio = None
+                for c in containers:
+                    if not isinstance(c, dict):
+                        continue
+                    for qk in ("maxBuyQty", "maxBuyQuantity", "buyQty", "maxQty"):
+                        if c.get(qk) not in (None, ""):
+                            raw_qty = c.get(qk)
+                            break
+                    if pp is None:
+                        pp = _first(c, "purchasingPower", "pp", "ee", default=None)
+                    if margin_ratio is None:
+                        margin_ratio = _first(c, "marginRatio", "mr", default=None)
+                    if raw_qty is not None:
+                        break
+
+                if raw_qty is not None:
+                    qty_lot = max(0, (int(_num(raw_qty, 0)) // 100) * 100)
+                    logger.info(
+                        "SSI maxBuySell %s @ %s: maxBuyQty=%s (lot=%s), purchasingPower=%s, marginRatio=%s",
+                        symbol, price, raw_qty, qty_lot, pp, margin_ratio,
+                    )
+                    return {
+                        "max_buy_qty": qty_lot,
+                        "purchasing_power": _num(pp, 0) if pp is not None else _num(cash_available_fallback, 0),
+                        "margin_ratio": margin_ratio,
+                        "source": "maxBuySell",
+                    }
+            else:
+                logger.warning("SSI maxBuySell %s @ %s phản hồi không thành công: %s", symbol, price, res)
+    except Exception as e:
+        logger.warning("SSI handle_max_buy_qty_service lỗi (%s @ %s): %s", symbol, price, e)
+
+    # Fallback an toàn: tính từ sức mua VND với đúng đơn vị đồng (VND) + 0.3% đệm phí giao dịch
+    cash_avail = None
+    if cash_available_fallback is not None:
+        cash_avail = _num(cash_available_fallback, 0)
+    elif account is not None:
+        try:
+            cash = _get_cash(account)
+            if cash:
+                withdrawable = _num(_first(cash, "withdrawable", "cashBalance", "cashBal", "eeCash", default=0))
+                cash_avail = _num(_first(cash, "purchasingPower", "ee50", "withdrawable", default=withdrawable))
+        except Exception as e:
+            logger.warning("Fallback _get_cash lỗi cho %s: %s", symbol, e)
+
+    cash_avail = _num(cash_avail, 0)
+    if price_vnd > 0 and cash_avail > 0:
+        qty_lot = max(0, (int(cash_avail / (price_vnd * 1.003)) // 100) * 100)
+    else:
+        qty_lot = 0
+
+    logger.info(
+        "SSI maxBuyQty fallback %s @ %s (price_vnd=%s): cash_avail=%s -> max_buy_qty=%s",
+        symbol, price, price_vnd, cash_avail, qty_lot,
+    )
+    return {
+        "max_buy_qty": qty_lot,
+        "purchasing_power": cash_avail,
+        "margin_ratio": None,
+        "source": "cash_fallback",
+    }
 
 
 def _unit_vnd(value) -> float:

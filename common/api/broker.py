@@ -24,5 +24,6 @@ handle_orders_matched = ssi_handler.handle_orders_matched
 handle_check_orders_status = ssi_handler.handle_check_orders_status
 handle_transaction_service = ssi_handler.handle_transaction_service
 handle_cash_balance_service = ssi_handler.handle_cash_balance_service
+handle_max_buy_qty_service = ssi_handler.handle_max_buy_qty_service
 handle_stock_balance_service = ssi_handler.handle_stock_balance_service
 validate_session = ssi_handler.validate_session

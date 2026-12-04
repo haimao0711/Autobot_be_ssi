@@ -291,6 +291,37 @@ class SSIHandlerTest(TestCase):
         self.assertEqual(status_map["ORD_FF"]["display_status"], "Đã khớp")
 
     @patch("common.api.ssi.client.send_request")
+    def test_handle_max_buy_qty_service(self, mock_send):
+        # 1. maxBuySell trả về bình thường và làm tròn xuống bội 100
+        mock_send.return_value = {
+            "status": 200,
+            "data": {"maxBuyQty": 560, "purchasingPower": 10000000, "marginRatio": "50%"},
+        }
+        res = handler.handle_max_buy_qty_service("u", "0901351", "NTL", 12.0, cash_available_fallback=999999999)
+        self.assertEqual(res["max_buy_qty"], 500)
+        self.assertEqual(res["source"], "maxBuySell")
+
+        # 2. maxBuySell trả về 0 (hết sức mua) phải giữ nguyên 0, KHÔNG fallback nhầm
+        mock_send.return_value = {
+            "status": 200,
+            "data": {"maxBuyQty": 0, "purchasingPower": 0},
+        }
+        res_zero = handler.handle_max_buy_qty_service("u", "0901351", "NTL", 12.0, cash_available_fallback=50000000)
+        self.assertEqual(res_zero["max_buy_qty"], 0)
+        self.assertEqual(res_zero["source"], "maxBuySell")
+
+        # 3. Fallback khi API maxBuySell lỗi -> phải tính đúng đơn vị VND (price * 1000 * 1.003)
+        mock_send.return_value = {"status": 500, "error": "Service unavailable"}
+        res_fb = handler.handle_max_buy_qty_service("u", "0901351", "NTL", 12.0, cash_available_fallback=10000000)
+        # 10,000,000 / (12,000 * 1.003) = 830.8 -> làm tròn xuống bội 100 = 800
+        self.assertEqual(res_fb["max_buy_qty"], 800)
+        self.assertEqual(res_fb["source"], "cash_fallback")
+
+        # 4. Fallback khi còn 1 triệu VND mua NTL giá 12.0 -> 0 CP (không bị lỗi lệch 1000 lần)
+        res_fb_low = handler.handle_max_buy_qty_service("u", "0901351", "NTL", 12.0, cash_available_fallback=1000000)
+        self.assertEqual(res_fb_low["max_buy_qty"], 0)
+
+    @patch("common.api.ssi.client.send_request")
     def test_handle_cash_balance_service(self, mock_send):
         mock_send.return_value = {
             "status": 200,

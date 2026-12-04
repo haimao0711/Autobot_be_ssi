@@ -32,7 +32,8 @@ from typing import List
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from common.api.broker import (handle_buy_service, handle_sell_service, handle_update_order_service, handle_cancel_order_service,
                                          handle_orders_not_matched, handle_orders_matched, handle_check_orders_status,
-                                         handle_stock_balance_service, handle_transaction_service, handle_cash_balance_service, validate_session)
+                                         handle_stock_balance_service, handle_transaction_service, handle_cash_balance_service,
+                                         handle_max_buy_qty_service, validate_session)
 from apps.configuration.details.services import ConfigurationServices
 from apps.stock.services import DownloadService
 from apps.account.detail.services import AccountService
@@ -90,13 +91,13 @@ def filter_rejected_orders_after_place(
 
         if sig in detail_signals:
             has_any_detail = True
-            is_item_rejected = (msg_copy.get('status') == 'Bị từ chối')
+            is_item_inactive = msg_copy.get('status') in ('Bị từ chối', 'Vượt quá sức mua')
 
             if oid:
                 oid_str = str(oid).strip()
                 info = order_status_map.get(oid_str)
                 if info and info.get('is_rejected'):
-                    is_item_rejected = True
+                    is_item_inactive = True
                     rejected_order_ids.add(oid_str)
                     msg_copy['status'] = 'Bị từ chối'
                     logger.warning(
@@ -106,7 +107,7 @@ def filter_rejected_orders_after_place(
                 elif info and info.get('display_status'):
                     msg_copy['status'] = info['display_status']
 
-            if not is_item_rejected:
+            if not is_item_inactive:
                 has_active_order = True
 
         updated_messages.append(msg_copy)
@@ -120,6 +121,75 @@ def filter_rejected_orders_after_place(
         return [], False, False
 
     return updated_messages, True, has_active_order
+
+
+def build_buy_order_plan(
+    total_volume: int,
+    number_order: int,
+    price_set_buy: float,
+    add_price_buy: float,
+    step_price: float,
+    floor_price: float,
+    is_sensitive_buy: bool,
+    sensitive_percentage: float,
+) -> list:
+    """Lập danh sách kế hoạch rải lệnh mua (giữ nguyên khối lượng từng lệnh dự kiến).
+
+    Trả về list các dict: [{"is_sensitive": bool, "price": float, "volume": int}, ...]
+    """
+    planned_orders = []
+    rem_vol = int(total_volume)
+    rem_orders = int(number_order)
+    used_prices = set()
+
+    if rem_vol >= 100 and is_sensitive_buy:
+        vol_sens = int(round_to_nearest_hundred(float(rem_vol) * sensitive_percentage))
+        price_sens = round_to_unit(price_set_buy, step_price)
+        if floor_price > 0 and price_sens < floor_price:
+            price_sens = round(floor_price, 2)
+        if vol_sens >= 100:
+            planned_orders.append({
+                "is_sensitive": True,
+                "price": round(price_sens, 2),
+                "volume": vol_sens,
+            })
+            used_prices.add(round(price_sens, 2))
+            rem_orders -= 1
+        rem_vol -= vol_sens
+
+    number_to_order = min(int(rem_orders), rem_vol // 100)
+    if rem_vol >= 100 and number_to_order > 0:
+        ladder_prices = calculate_ladder_prices(
+            base_start_price=price_set_buy,
+            add_price=add_price_buy,
+            step_price=step_price,
+            count=number_to_order,
+            side="B",
+            min_price=floor_price,
+            existing_prices=used_prices,
+        )
+        for i in range(number_to_order):
+            divisor = number_to_order - i
+            if i != number_to_order - 1:
+                vol_step = int(round_to_nearest_hundred(rem_vol / divisor))
+            else:
+                vol_step = int(round_to_nearest_hundred(rem_vol))
+            price_step = (
+                ladder_prices[i]
+                if i < len(ladder_prices)
+                else round_to_unit(price_set_buy - add_price_buy - i * step_price, step_price)
+            )
+            if floor_price > 0 and price_step < floor_price:
+                price_step = round(floor_price, 2)
+            if vol_step >= 100:
+                planned_orders.append({
+                    "is_sensitive": False,
+                    "price": round(price_step, 2),
+                    "volume": vol_step,
+                })
+            rem_vol -= vol_step
+
+    return planned_orders
 
 
 def cancel_all_orders(user: User, user_name: str, account: str, symbol: str, request_url: str, session: str, asp_net_session: str, side: str):
@@ -1105,17 +1175,19 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                     send_message_telegram(user, MessageTypeEnum.OVERALL, msg_limit)
                     send_message_telegram(user, MessageTypeEnum.ACT, msg_limit)
                     return
-                elif not cash_available:
+                elif not cash_balance_res:
                     logger.info(f'không có respon khi lấy sức mua (cash_available) {symbol}')
                     send_message_telegram(user, MessageTypeEnum.OVERALL, f'⚠️ Không lấy được sức mua cho {symbol}. Hủy yêu cầu mua tay!')
                     return
+                elif cash_available <= 0:
+                    msg_over_pp = f"⚠️ Tài khoản {account} - Mã {symbol}: Vượt quá sức mua"
+                    logger.info(f"[{symbol}] Sức mua khả dụng <= 0 ({cash_available}), không gửi lệnh mua tay lên sàn.")
+                    send_message_telegram(user, MessageTypeEnum.OVERALL, msg_over_pp)
+                    send_message_telegram(user, MessageTypeEnum.ACT, msg_over_pp)
+                    return
                 else: 
-                    volume_buy_balance =  int(volume_to_buy - stock_balance)
-                    volume_calc = min(((int(volume_to_buy * percent_first_buy) + 99) // 100) * 100,(volume_buy_balance // 100) * 100)
-                    
-                    # Ensure we don't exceed purchasing power
-                    max_volume_by_cash = (cash_available // price_set_buy // 100) * 100 if price_set_buy > 0 else 0
-                    volume = min(volume_calc, max_volume_by_cash)
+                    volume_buy_balance = int(volume_to_buy - stock_balance)
+                    volume = min(((int(volume_to_buy * percent_first_buy) + 99) // 100) * 100, (volume_buy_balance // 100) * 100)
 
                     if volume < 100:
                         msg_vol_err = (
@@ -1124,8 +1196,6 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                             f"• Cấu hình mua tối đa: {int(volume_to_buy):,} CP\n"
                             f"• Khối lượng có thể mua thêm: {int(volume_buy_balance):,} CP"
                         )
-                        if max_volume_by_cash < 100:
-                            msg_vol_err += f"\n• Sức mua hiện tại chỉ đủ mua tối đa: {int(max_volume_by_cash):,} CP"
                         logger.info(f"Mã {symbol} đạt khối lượng tối đa hoặc khối lượng quá nhỏ (< 100)")
                         send_message_telegram(user, MessageTypeEnum.OVERALL, msg_vol_err)
                         send_message_telegram(user, MessageTypeEnum.ACT, msg_vol_err)
@@ -1134,7 +1204,7 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                     current_batch_order_nums = [] # Lưu các mã lệnh của phiên hiện tại
                     round_start_time_str = datetime.now(pytz.timezone('Asia/Ho_Chi_Minh')).strftime("%H:%M:%S")
                     
-                    logger.info(f"Debug Buy Volume Calculation: volume_to_buy={volume_to_buy}, stock_balance={stock_balance}, volume_calc={volume_calc}, max_volume_by_cash={max_volume_by_cash}, final_volume={volume}")
+                    logger.info(f"Debug Buy Volume Calculation: volume_to_buy={volume_to_buy}, stock_balance={stock_balance}, planned_volume={volume}")
                     buy_attrs = {
                         "user_account": account,
                         "platform_trading": "SSI FastConnect v3",
@@ -1148,7 +1218,7 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                         'user_account': account,
                         'stock': symbol,
                         'volume_to_buy': int(volume_to_buy),
-                        'volume_set_buy': volume,
+                        'volume_set_buy': int(volume),
                         'level': level,
                         'start_price': round(start_price, 2),
                         "current_price": round(price_current, 2),
@@ -1178,147 +1248,111 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                             logger.warning(msg_lock)
                             send_message_telegram(user, MessageTypeEnum.OVERALL, msg_lock)
                             return
-                        
-                        # Tải lại sức mua ngay trước khi đặt lệnh để đảm bảo số liệu mới nhất sau khi lock
-                        cash_balance_latest = handle_cash_balance_service(user_name, account, request_url, session, asp_net_session)
-                        cash_available_latest = cash_balance_latest.get('cash_available', 0) if cash_balance_latest else 0
-                        if cash_available_latest < volume * price_set_buy:
-                            logger.info(f'Sức mua không đủ sau khi lock, điều chỉnh lại volume {symbol}')
-                            volume = int((cash_available_latest / price_set_buy // 100) * 100)
 
-                        # Xử lý mua nhạy cảm 
-                        if volume >=100 and trading_config.stock_config_is_mode_sensitive_buy:
-                            sensitive_percentage = trading_config.stock_config_percent_sensitive_buy
-                            logger.info(f'sensitive_percentage {symbol}: {sensitive_percentage}')
-                            volume_buy_sensitive = round_to_nearest_hundred(float(volume) * sensitive_percentage)
-                            logger.info(f'volume_buy_sensitive {symbol}: {volume_buy_sensitive}')
-                            
-                            buy_order_attrs_send = {
-                                'stock': symbol,
-                                'price': round_to_unit(price_set_buy, step_price),
-                                'volume': int(volume_buy_sensitive)
-                            }
-                            logger.info(f'buy_order_attrs_send {symbol}: {buy_order_attrs_send}')
-                            res_buy = handle_buy_service(user_name, account, request_url, symbol, session, asp_net_session, buy_order_attrs_send['price'],  buy_order_attrs_send['volume'], ref_id)
-                            logger.info(f"[{symbol}] KẾT QUẢ GỌI handle_buy_service (Lệnh mua nhạy cảm): {res_buy}")
+                        # Lập kế hoạch rải lệnh theo cấu hình ban đầu (Cách 1: giữ nguyên KL từng lệnh dự kiến)
+                        planned_orders = build_buy_order_plan(
+                            total_volume=volume,
+                            number_order=number_order,
+                            price_set_buy=price_set_buy,
+                            add_price_buy=add_price_buy,
+                            step_price=step_price,
+                            floor_price=floor_price,
+                            is_sensitive_buy=trading_config.stock_config_is_mode_sensitive_buy,
+                            sensitive_percentage=trading_config.stock_config_percent_sensitive_buy,
+                        )
+
+                        if not planned_orders:
+                            logger.info(f'Mã {symbol} không có lệnh hợp lệ để đặt (volume={volume})')
+                            msg_vol_err = (
+                                f"⚠️ Yêu cầu mua {symbol} không thành công: Mã {symbol} đã đạt khối lượng tối đa hoặc khối lượng quá nhỏ (< 100 CP).\n"
+                                f"• Đang nắm giữ: {int(stock_balance):,} CP\n"
+                                f"• Cấu hình mua tối đa: {int(volume_to_buy):,} CP\n"
+                                f"• Khối lượng có thể mua thêm: {int(volume_buy_balance):,} CP"
+                            )
+                            send_message_telegram(user, MessageTypeEnum.OVERALL, msg_vol_err)
+                            send_message_telegram(user, MessageTypeEnum.ACT, msg_vol_err)
+                            return
+
+                        # Tải lại sức mua mới nhất & khối lượng mua tối đa riêng cho mã này ngay sau khi lấy lock
+                        cash_balance_latest = handle_cash_balance_service(user_name, account, request_url, session, asp_net_session)
+                        cash_available_latest = cash_balance_latest.get('cash_available', 0) if cash_balance_latest else cash_available
+                        max_planned_price = max(o['price'] for o in planned_orders)
+                        max_buy_res = handle_max_buy_qty_service(
+                            user_name, account, symbol, max_planned_price,
+                            cash_available_fallback=cash_available_latest,
+                        )
+                        remaining_buyable_qty = int(max_buy_res.get('max_buy_qty', 0))
+                        logger.info(
+                            f"[{symbol}] Kiểm tra sức mua trước khi rải mua tay: "
+                            f"max_buy_qty={remaining_buyable_qty} (source={max_buy_res.get('source')}, "
+                            f"max_price={max_planned_price}, planned_orders={planned_orders})"
+                        )
+
+                        # Nếu TẤT CẢ các lệnh trong kế hoạch đều vượt quá sức mua -> chỉ gửi 1 tin nhắn chung, không đặt lệnh lên sàn
+                        if not any(remaining_buyable_qty >= o['volume'] for o in planned_orders):
+                            msg_over_pp = f"⚠️ Tài khoản {account} - Mã {symbol}: Vượt quá sức mua"
+                            logger.info(f"[{symbol}] Toàn bộ lệnh mua tay vượt quá sức mua (max_buy_qty={remaining_buyable_qty}). Không gửi lên sàn.")
+                            send_message_telegram(user, MessageTypeEnum.OVERALL, msg_over_pp)
+                            send_message_telegram(user, MessageTypeEnum.ACT, msg_over_pp)
+                            return
+
+                        total_planned = len(planned_orders)
+                        for idx, plan in enumerate(planned_orders):
+                            price = plan['price']
+                            volume_buy = plan['volume']
+                            order_label = "Lệnh mua nhạy cảm" if plan['is_sensitive'] else f"Lệnh mua lần {idx+1}/{total_planned}"
+
+                            if remaining_buyable_qty < volume_buy:
+                                logger.info(
+                                    f"[{symbol}] Không gửi {order_label} lên sàn do Vượt quá sức mua "
+                                    f"(Price={price}, Volume={volume_buy}, Sức mua còn={remaining_buyable_qty} CP)"
+                                )
+                                buy_messages.append({
+                                    'status_signal': SignalTelegramEnum.BUY_ORDER_DETAIL,
+                                    'stock': symbol,
+                                    'price': price,
+                                    'volume': volume_buy,
+                                    'status': 'Vượt quá sức mua',
+                                })
+                                continue
+
+                            ref_id_step = f"{user_name}.I.test.{int(time.time()*1000)}"
+                            logger.info(f"Thực hiện {order_label} cho {symbol}: Price={price}, Volume={volume_buy}, RefID={ref_id_step}")
+                            res_buy = handle_buy_service(user_name, account, request_url, symbol, session, asp_net_session, price, volume_buy, ref_id_step)
+                            logger.info(f"[{symbol}] KẾT QUẢ GỌI handle_buy_service ({order_label}): {res_buy}")
                             if res_buy and res_buy.get('order_num'):
                                 is_send_order_buy = True
-                                buy_order_sensitive_attrs = {
+                                buy_order_details_attrs = {
                                     'stock': res_buy['symbol'],
                                     'price': round(res_buy['price'], 2),
                                     'volume': res_buy['volume'],
                                     'status': res_buy['status'],
                                     '_order_num': str(res_buy['order_num']),
                                 }
-                                buy_messages.append({'status_signal': SignalTelegramEnum.BUY_ORDER_DETAIL,
-                                                **buy_order_sensitive_attrs })
+                                buy_messages.append({
+                                    'status_signal': SignalTelegramEnum.BUY_ORDER_DETAIL,
+                                    **buy_order_details_attrs
+                                })
                                 current_batch_order_nums.append(res_buy['order_num'])
-                                number_order -= 1
-                                logger.info(f"[{symbol}] Đặt lệnh mua nhạy cảm THÀNH CÔNG -> OrderID: {res_buy.get('order_num')}, Price: {res_buy.get('price')}, Volume: {res_buy.get('volume')}")
+                                remaining_buyable_qty = max(0, remaining_buyable_qty - int(res_buy['volume']))
+                                logger.info(f"[{symbol}] Đặt {order_label} THÀNH CÔNG -> OrderID: {res_buy.get('order_num')}, Price: {res_buy.get('price')}, Volume: {res_buy.get('volume')}, Sức mua còn: {remaining_buyable_qty}")
                             else:
                                 error_msg = res_buy.get('error') if (res_buy and isinstance(res_buy, dict)) else "API không phản hồi"
-                                logger.info(f"Lệnh mua nhạy cảm handle_buy_service của {symbol} thất bại: {error_msg}")
+                                msg_error = f"{order_label} cho {symbol} thất bại: {error_msg}"
+                                logger.error(f"Error: {msg_error}")
                                 if isinstance(res_buy, dict) and res_buy.get('is_rejected'):
                                     buy_messages.append({
                                         'status_signal': SignalTelegramEnum.BUY_ORDER_DETAIL,
                                         'stock': res_buy.get('symbol', symbol),
-                                        'price': round(res_buy.get('price', buy_order_attrs_send['price']), 2),
-                                        'volume': res_buy.get('volume', buy_order_attrs_send['volume']),
+                                        'price': round(res_buy.get('price', price), 2),
+                                        'volume': res_buy.get('volume', volume_buy),
                                         'status': 'Bị từ chối',
                                     })
                                 else:
-                                    send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ Lệnh mua nhạy cảm cho {symbol} thất bại: {error_msg}")
-                            
-                            # 2. Luôn trừ khối lượng dự kiến để tránh dồn khối lượng (snowball) khi lỗi
-                            volume -= int(volume_buy_sensitive)
-                        else:
-                            if volume < 100:
-                                logger.info(f'Mã {symbol} đạt khối lượng tối đa hoặc khối lượng quá nhỏ (< 100)') 
-                            else:
-                                logger.info(f'Bắt đầu quy trình đặt lệnh mua chia nhỏ cho {symbol}')
-                            logger.info(f'volume_to_buy {symbol}: {volume_to_buy}')
-                            logger.info(f'volume_set_buy {symbol}: {volume}')
-                        
-                        # Chia đều phần còn lại của volume to buy
-                        number_to_order = min(int(number_order), volume // 100)
-                        if volume >= 100 and number_to_order > 0:
-                            used_buy_prices = set()
-                            if is_send_order_buy and 'buy_order_sensitive_attrs' in locals():
-                                used_buy_prices.add(buy_order_sensitive_attrs.get('price'))
+                                    send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ {msg_error}")
 
-                            ladder_prices = calculate_ladder_prices(
-                                base_start_price=price_set_buy,
-                                add_price=add_price_buy,
-                                step_price=step_price,
-                                count=number_to_order,
-                                side="B",
-                                min_price=floor_price,
-                                existing_prices=used_buy_prices
-                            )
+                            time.sleep(0.2)
 
-                            for i in range(number_to_order):
-                                divisor = number_to_order - i
-                                if i != number_to_order - 1:
-                                    volume_buy = round_to_nearest_hundred(volume / divisor)
-                                else:
-                                    volume_buy = round_to_nearest_hundred(volume)
-                                
-                                # Gửi các lệnh buy tương tự process_trading
-                                ref_id = f"{user_name}.I.test.{int(time.time()*1000)}"
-                                price = ladder_prices[i] if i < len(ladder_prices) else round_to_unit(price_set_buy - add_price_buy - i*step_price, step_price)
-                                if price < floor_price:
-                                    price = round(floor_price, 2)
-                                
-                                if volume_buy >= 100:
-                                    logger.info(f"Thực hiện lệnh mua lần thứ {i+1}/{number_to_order} cho {symbol}: Price={price}, Volume={volume_buy}, RefID={ref_id}")
-                                    res_buy = handle_buy_service(user_name, account, request_url, symbol, session, asp_net_session, price, volume_buy, ref_id)
-                                    logger.info(f"[{symbol}] KẾT QUẢ GỌI handle_buy_service (Lệnh mua lần {i+1}/{number_to_order}): {res_buy}")
-                                    if res_buy and res_buy.get('order_num'):
-                                        is_send_order_buy = True
-                                        buy_order_details_attrs = {
-                                            'stock': res_buy['symbol'],
-                                            'price': round(res_buy['price'], 2),
-                                            'volume': res_buy['volume'],
-                                            'status': res_buy['status'],
-                                            '_order_num': str(res_buy['order_num']),
-                                        }
-                                        buy_messages.append({
-                                            'status_signal': SignalTelegramEnum.BUY_ORDER_DETAIL,
-                                            **buy_order_details_attrs
-                                        })
-                                        current_batch_order_nums.append(res_buy['order_num'])
-                                        volume -= int(res_buy['volume'])
-                                        logger.info(f"[{symbol}] Đặt lệnh mua lần {i+1}/{number_to_order} THÀNH CÔNG -> OrderID: {res_buy.get('order_num')}, Price: {res_buy.get('price')}, Volume: {res_buy.get('volume')}")
-                                    else:
-                                        error_msg = res_buy.get('error') if (res_buy and isinstance(res_buy, dict)) else "API không phản hồi"
-                                        msg_error = f"Lệnh mua lần thứ {i+1} cho {symbol} thất bại: {error_msg}"
-                                        logger.error(f"Error: {msg_error}")
-                                        if isinstance(res_buy, dict) and res_buy.get('is_rejected'):
-                                            buy_messages.append({
-                                                'status_signal': SignalTelegramEnum.BUY_ORDER_DETAIL,
-                                                'stock': res_buy.get('symbol', symbol),
-                                                'price': round(res_buy.get('price', price), 2),
-                                                'volume': res_buy.get('volume', volume_buy),
-                                                'status': 'Bị từ chối',
-                                            })
-                                        else:
-                                            send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ {msg_error}")
-                                        volume -= int(volume_buy)
-                                else:
-                                    logger.info(f"Bỏ qua lệnh mua lần thứ {i+1} của {symbol} do volume_buy < 100 ({volume_buy})")
-                                
-                                time.sleep(0.2)
-                        else:
-                            logger.info(f'Mã {symbol} đạt khối lượng tối đa hoặc volume < 100') 
-                            if not is_send_order_buy and len(buy_messages) <= 1:
-                                msg_vol_err = (
-                                    f"⚠️ Yêu cầu mua {symbol} không thành công: Mã {symbol} đã đạt khối lượng tối đa hoặc khối lượng quá nhỏ (< 100 CP).\n"
-                                    f"• Đang nắm giữ: {int(stock_balance):,} CP\n"
-                                    f"• Cấu hình mua tối đa: {int(volume_to_buy):,} CP\n"
-                                    f"• Khối lượng có thể mua thêm: {int(volume_buy_balance):,} CP"
-                                )
-                                send_message_telegram(user, MessageTypeEnum.OVERALL, msg_vol_err)
-                                send_message_telegram(user, MessageTypeEnum.ACT, msg_vol_err)
                         if is_send_order_buy:
                             # Đợi 2s để SSI/Sở cập nhật trạng thái lệnh & vị thế mới trước khi nhả lock và đối soát
                             time.sleep(2)
@@ -2523,12 +2557,8 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                         # Dao động cộng trừ    
                         add_price_buy = trading_config.stock_config_add_price_buy
                         volume_to_buy = overview_config.volume_to_buy                
-                        volume_buy_balance =  int(volume_to_buy - volume_stock_balance)
-                        volume = min(((int(volume_to_buy * percent_first_buy) + 99) // 100) * 100,(volume_buy_balance // 100) * 100)
-                        if cash_available < volume*start_price:
-                            logger.info('roi vao truong hop khong du tien mua theo yeu cau nen mua het so tien con lai')
-                            volume = cash_available/start_price
-                            volume = int(volume // 100 * 100)
+                        volume_buy_balance = int(volume_to_buy - volume_stock_balance)
+                        volume = min(((int(volume_to_buy * percent_first_buy) + 99) // 100) * 100, (volume_buy_balance // 100) * 100)
 
                         if volume < 100:
                             msg_vol_err = (
@@ -2541,6 +2571,7 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                             send_message_telegram(user, MessageTypeEnum.OVERALL, msg_vol_err)
                             send_message_telegram(user, MessageTypeEnum.ACT, msg_vol_err)
                             return
+
                         buy_order_overrall_attrs = {
                             'user_account': account,
                             'stock': symbol,
@@ -2562,92 +2593,83 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                         buy_messages = []
                         buy_messages.append({'status_signal': SignalTelegramEnum.BUY_ORDER_OVERRAL,
                                         **buy_order_overrall_attrs })  
-                                
-                        # Xử lý mua nhạy cảm 
-                        if volume >=100 and trading_config.stock_config_is_mode_sensitive_buy:
-                            sensitive_percentage = trading_config.stock_config_percent_sensitive_buy
-                            volume_buy_sensitive = round_to_nearest_hundred(float(volume) * sensitive_percentage)                        
-                            buy_order_attrs_send = {
-                                'stock': symbol,
-                                # 'price': round(float(high_last_row - add_price_buy), 2) if round(float(high_last_row - add_price_buy), 2) > floor_price else round(floor_price, 2),
-                                'price': round_to_unit(price_set_buy, step_price),
-                                'volume': int(volume_buy_sensitive)
-                            }
-                            res_buy = handle_buy_service(user_name, account, request_url, symbol, session, asp_net_session, buy_order_attrs_send['price'],  buy_order_attrs_send['volume'], ref_id)
-                            logger.info(f"[{symbol}] [Auto] KẾT QUẢ GỌI handle_buy_service (Lệnh mua nhạy cảm): {res_buy}")
-                            if res_buy and res_buy.get('order_num'):
-                                is_send_order_buy = True
-                                buy_order_sensitive_attrs = {
-                                    'stock': res_buy['symbol'],
-                                    'price': round(res_buy['price'], 2),
-                                    'volume': res_buy['volume'],
-                                    'status': res_buy['status'],
-                                    '_order_num': str(res_buy['order_num']),
-                                }
-                                buy_messages.append({'status_signal': SignalTelegramEnum.BUY_ORDER_DETAIL,
-                                                **buy_order_sensitive_attrs })
-                                volume -= int(res_buy['volume'])
-                                current_batch_order_nums.append(res_buy['order_num'])
-                                number_order -= 1
-                                logger.info(f"[{symbol}] [Auto] Đặt lệnh mua nhạy cảm THÀNH CÔNG -> OrderID: {res_buy.get('order_num')}")
-                            else:
-                                error_msg = res_buy.get('error') if (res_buy and isinstance(res_buy, dict)) else "API không phản hồi"
-                                logger.info(f"[{symbol}] [Auto] Lệnh mua nhạy cảm handle_buy_service thất bại: {error_msg}")
-                                if isinstance(res_buy, dict) and res_buy.get('is_rejected'):
-                                    buy_messages.append({
-                                        'status_signal': SignalTelegramEnum.BUY_ORDER_DETAIL,
-                                        'stock': res_buy.get('symbol', symbol),
-                                        'price': round(res_buy.get('price', buy_order_attrs_send['price']), 2),
-                                        'volume': res_buy.get('volume', buy_order_attrs_send['volume']),
-                                        'status': 'Bị từ chối',
-                                    })
-                        # Chia đều phần còn lại của volume to buy
-                        number_order = min(number_order, volume // 100)
-                        if volume >= 100 and number_order > 0:
-                            used_buy_prices = set()
-                            if is_send_order_buy and 'buy_order_sensitive_attrs' in locals():
-                                used_buy_prices.add(buy_order_sensitive_attrs.get('price'))
 
-                            ladder_prices = calculate_ladder_prices(
-                                base_start_price=price_set_buy,
-                                add_price=add_price_buy,
-                                step_price=step_price,
-                                count=int(number_order),
-                                side="B",
-                                min_price=floor_price,
-                                existing_prices=used_buy_prices
+                        # Lập kế hoạch rải lệnh theo cấu hình ban đầu (Cách 1: giữ nguyên KL từng lệnh dự kiến)
+                        planned_orders = build_buy_order_plan(
+                            total_volume=volume,
+                            number_order=number_order,
+                            price_set_buy=price_set_buy,
+                            add_price_buy=add_price_buy,
+                            step_price=step_price,
+                            floor_price=floor_price,
+                            is_sensitive_buy=trading_config.stock_config_is_mode_sensitive_buy,
+                            sensitive_percentage=trading_config.stock_config_percent_sensitive_buy,
+                        )
+
+                        if planned_orders:
+                            # Tải lại sức mua mới nhất & khối lượng mua tối đa riêng cho mã này ngay sau khi lấy lock
+                            cash_balance_latest = handle_cash_balance_service(user_name, account, request_url, session, asp_net_session)
+                            cash_available_latest = cash_balance_latest.get('cash_available', 0) if cash_balance_latest else cash_available
+                            max_planned_price = max(o['price'] for o in planned_orders)
+                            max_buy_res = handle_max_buy_qty_service(
+                                user_name, account, symbol, max_planned_price,
+                                cash_available_fallback=cash_available_latest,
+                            )
+                            remaining_buyable_qty = int(max_buy_res.get('max_buy_qty', 0))
+                            logger.info(
+                                f"[{symbol}] [Auto] Kiểm tra sức mua trước khi rải mua tự động: "
+                                f"max_buy_qty={remaining_buyable_qty} (source={max_buy_res.get('source')}, "
+                                f"max_price={max_planned_price}, planned_orders={planned_orders})"
                             )
 
-                            for i in range(int(number_order)):
-                                divisor = number_order - i
-                                if i != int(number_order) - 1:
-                                    volume_buy = round_to_nearest_hundred(volume / divisor)
-                                else:
-                                    volume_buy = round_to_nearest_hundred(volume)
-                                # Gửi các lệnh buy sử dụng round_to_unit
-                                ref_id = f"{user_name}.I.test.{int(time.time()*1000)}"
-                                price = ladder_prices[i] if i < len(ladder_prices) else round_to_unit(price_set_buy - add_price_buy - i*step_price, step_price)
-                                if price < floor_price:
-                                    price = round(floor_price, 2)
-                                if volume_buy >= 100:
-                                    res_buy = handle_buy_service(user_name, account, request_url, symbol, session, asp_net_session, price,  volume_buy, ref_id)
-                                    logger.info(f"[{symbol}] [Auto] KẾT QUẢ GỌI handle_buy_service (Lệnh mua lần {i+1}): {res_buy}")
+                            # Nếu TẤT CẢ các lệnh trong kế hoạch đều vượt quá sức mua -> chỉ gửi 1 tin nhắn chung, không đặt lệnh lên sàn
+                            if not any(remaining_buyable_qty >= o['volume'] for o in planned_orders):
+                                msg_over_pp = f"⚠️ Tài khoản {account} - Mã {symbol}: Vượt quá sức mua"
+                                logger.info(f"[{symbol}] [Auto] Toàn bộ lệnh mua tự động vượt quá sức mua (max_buy_qty={remaining_buyable_qty}). Không gửi lên sàn.")
+                                send_message_telegram(user, MessageTypeEnum.OVERALL, msg_over_pp)
+                                send_message_telegram(user, MessageTypeEnum.ACT, msg_over_pp)
+                                buy_messages = []
+                            else:
+                                total_planned = len(planned_orders)
+                                for idx, plan in enumerate(planned_orders):
+                                    price = plan['price']
+                                    volume_buy = plan['volume']
+                                    order_label = "Lệnh mua nhạy cảm" if plan['is_sensitive'] else f"Lệnh mua lần {idx+1}/{total_planned}"
+
+                                    if remaining_buyable_qty < volume_buy:
+                                        logger.info(
+                                            f"[{symbol}] [Auto] Không gửi {order_label} lên sàn do Vượt quá sức mua "
+                                            f"(Price={price}, Volume={volume_buy}, Sức mua còn={remaining_buyable_qty} CP)"
+                                        )
+                                        buy_messages.append({
+                                            'status_signal': SignalTelegramEnum.BUY_ORDER_DETAIL,
+                                            'stock': symbol,
+                                            'price': price,
+                                            'volume': volume_buy,
+                                            'status': 'Vượt quá sức mua',
+                                        })
+                                        continue
+
+                                    ref_id_step = f"{user_name}.I.test.{int(time.time()*1000)}"
+                                    res_buy = handle_buy_service(user_name, account, request_url, symbol, session, asp_net_session, price, volume_buy, ref_id_step)
+                                    logger.info(f"[{symbol}] [Auto] KẾT QUẢ GỌI handle_buy_service ({order_label}): {res_buy}")
                                     if res_buy and res_buy.get('order_num'):
                                         is_send_order_buy = True
                                         buy_order_details_attrs = {
-                                        'stock': res_buy['symbol'],
-                                        'price': round(res_buy['price'], 2),
-                                        'volume': res_buy['volume'],
-                                        'status': res_buy['status'],
-                                        '_order_num': str(res_buy['order_num']),
-                                        }                
+                                            'stock': res_buy['symbol'],
+                                            'price': round(res_buy['price'], 2),
+                                            'volume': res_buy['volume'],
+                                            'status': res_buy['status'],
+                                            '_order_num': str(res_buy['order_num']),
+                                        }
                                         buy_messages.append({'status_signal': SignalTelegramEnum.BUY_ORDER_DETAIL,
-                                                        **buy_order_details_attrs })                            
+                                                        **buy_order_details_attrs })
                                         current_batch_order_nums.append(res_buy['order_num'])
-                                        logger.info(f"[{symbol}] [Auto] Đặt lệnh mua lần {i+1} THÀNH CÔNG -> OrderID: {res_buy.get('order_num')}")
+                                        remaining_buyable_qty = max(0, remaining_buyable_qty - int(res_buy['volume']))
+                                        logger.info(f"[{symbol}] [Auto] Đặt {order_label} THÀNH CÔNG -> OrderID: {res_buy.get('order_num')}, Sức mua còn: {remaining_buyable_qty}")
                                     else:
                                         error_msg = res_buy.get('error') if (res_buy and isinstance(res_buy, dict)) else "API không phản hồi"
-                                        logger.error(f"[{symbol}] [Auto] Error: lệnh mua lần thứ {i+1} hàm handle_buy_service thất bại: {error_msg}")
+                                        logger.error(f"[{symbol}] [Auto] Error: {order_label} hàm handle_buy_service thất bại: {error_msg}")
                                         if isinstance(res_buy, dict) and res_buy.get('is_rejected'):
                                             buy_messages.append({
                                                 'status_signal': SignalTelegramEnum.BUY_ORDER_DETAIL,
@@ -2656,11 +2678,9 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                                                 'volume': res_buy.get('volume', volume_buy),
                                                 'status': 'Bị từ chối',
                                             })
-                                else:
-                                    logger.info(f"[{symbol}] [Auto] Bỏ qua lệnh mua lần thứ {i+1} do volume_buy < 100 ({volume_buy})")
-                                volume -= volume_buy  
-                
-                        # Đợi 2s để SSI/Sở cập nhật trạng thái lệnh & vị thế mới, rồi đối soát cập nhật trạng thái ('Chưa khớp' / 'Bị từ chối')
+                                    time.sleep(0.2)
+
+                        # Đợi 2s để SSI/Sở cập nhật trạng thái lệnh & vị thế mới, rồi đối soát cập nhật trạng thái ('Chưa khớp' / 'Bị từ chối' / 'Vượt quá sức mua')
                         has_any_buy_detail = False
                         if is_send_order_buy or len(buy_messages) > 1:
                             if is_send_order_buy:
