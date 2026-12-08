@@ -1033,23 +1033,25 @@ def _position_metrics(p: dict) -> dict:
     t1 = _num(_first(p, "t1BuyQuantity", "buyT1", "t1", "t1Quantity", "t1Qty", default=0))
     t2 = _num(_first(p, "t2BuyQuantity", "buyT2", "t2", "t2Quantity", "t2Qty", default=0))
     t3 = _num(_first(p, "t3BuyQuantity", "buyT3", "t3", "t3Quantity", "t3Qty", default=0))
-    t_waiting = t1 + t2 + t3
 
-    # Xử lý tránh cộng trùng khi hàng vừa về trong ngày (quantity đã có nhưng t1BuyQuantity/t2BuyQuantity chưa kịp xóa)
-    if on_hand > 0 and t_waiting > 0:
-        if t_waiting == on_hand or t_waiting == sellable:
-            # Lượng t_waiting này chính là lượng vừa về tài khoản thành on_hand/sellable
-            waiting_actual = 0.0
-        elif t_waiting > on_hand:
-            # Có mua thêm nhưng có 1 phần trùng với on_hand vừa về
-            waiting_actual = t_waiting - on_hand
-        else:
-            # Nếu on_hand > t_waiting: kiểm tra nếu t1 hoặc t2 trùng với sellable thì là hàng vừa về
-            waiting_actual = t_waiting if (t1 != sellable and t2 != sellable) else 0.0
+    # Trong chu kỳ T+2 của TTCK Việt Nam, cổ phiếu mua khớp trong phiên hôm nay (T0 / boughtQuantity)
+    # thường được SSI ghi nhận đồng thời vào cả t2BuyQuantity -> dùng max(t0, t2) để tránh cộng đúp x2.
+    today_buy = max(t0, t2)
+    t_waiting_all = t1 + today_buy + t3
+
+    # Tránh cộng trùng khi:
+    # (a) SSI đã gộp sẵn hàng mua chưa về (T0/T1/T2) vào trường quantity/onHand (khi đó settled_actual > sellable),
+    # (b) Hàng T1 vừa về khả dụng trong ngày nhưng SSI chưa kịp reset t1BuyQuantity về 0.
+    unsettled_in_on_hand = max(0.0, settled_actual - sellable)
+    if unsettled_in_on_hand > 0 and t_waiting_all > 0:
+        waiting_actual = max(0.0, t_waiting_all - unsettled_in_on_hand)
+    elif on_hand > 0 and t_waiting_all > 0:
+        t1_effective = 0.0 if (t1 > 0 and today_buy == 0 and (t1 == sellable or t1 == on_hand)) else t1
+        waiting_actual = t1_effective + today_buy + t3
     else:
-        waiting_actual = t_waiting
+        waiting_actual = t_waiting_all
 
-    qty = settled_actual + t0 + waiting_actual
+    qty = settled_actual + waiting_actual
 
     # Tổng khối lượng từ trường tổng của sàn SSI (nếu có)
     total_qty_raw = _first(p, 
@@ -1071,6 +1073,11 @@ def _position_metrics(p: dict) -> dict:
             sellable = on_hand
         else:
             qty = max(qty, sellable)
+    if symbol and (qty > 0 or sellable > 0):
+        logger.debug(
+            "[SSI POSITION METRICS] %s | on_hand=%s, sellable=%s, sold_pending=%s, t0=%s, t1=%s, t2=%s, t3=%s, total_raw=%s -> qty=%s",
+            symbol, int(on_hand), int(sellable), int(sold_pending), int(t0), int(t1), int(t2), int(t3), total_qty_raw, int(qty),
+        )
     price = _unit_vnd(_first(p, "marketPrice", "lastPrice", "currentPrice", "closePrice",
                              "matchPrice", "price", default=0))
     avg = _unit_vnd(_first(p, "avgPrice", "averagePrice", "costPrice", "avgCost", "tradePrice", "buyPrice", "cost", default=0))

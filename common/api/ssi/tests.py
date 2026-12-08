@@ -321,6 +321,82 @@ class SSIHandlerTest(TestCase):
         res_fb_low = handler.handle_max_buy_qty_service("u", "0901351", "NTL", 12.0, cash_available_fallback=1000000)
         self.assertEqual(res_fb_low["max_buy_qty"], 0)
 
+    def test_position_metrics_no_t0_double_count(self):
+        # 1. Ngày T0 vừa mua khớp 2000 PDR: SSI trả đồng thời boughtQuantity=2000 và t2BuyQuantity=2000
+        m1 = handler._position_metrics({
+            "symbol": "PDR",
+            "quantity": 0,
+            "sellableQuantity": 0,
+            "boughtQuantity": 2000,
+            "t1BuyQuantity": 0,
+            "t2BuyQuantity": 2000,
+            "avgPrice": 10600,
+            "marketPrice": 10750,
+        })
+        self.assertEqual(m1["quantity"], 2000)
+        self.assertEqual(m1["sellable"], 0)
+
+        # 2. Ngày T0 SSI gộp sẵn quantity=2000 (sellable=0) kèm boughtQuantity=2000
+        m2 = handler._position_metrics({
+            "symbol": "PDR",
+            "quantity": 2000,
+            "sellableQuantity": 0,
+            "boughtQuantity": 2000,
+            "t1BuyQuantity": 0,
+            "t2BuyQuantity": 0,
+            "avgPrice": 10600,
+            "marketPrice": 10750,
+        })
+        self.assertEqual(m2["quantity"], 2000)
+        self.assertEqual(m2["sellable"], 0)
+
+        # 3. Ngày T0 SSI gộp sẵn quantity=2000 (sellable=0) kèm boughtQuantity=2000 và t2BuyQuantity=2000
+        m3 = handler._position_metrics({
+            "symbol": "PDR",
+            "quantity": 2000,
+            "sellableQuantity": 0,
+            "boughtQuantity": 2000,
+            "t1BuyQuantity": 0,
+            "t2BuyQuantity": 2000,
+        })
+        self.assertEqual(m3["quantity"], 2000)
+
+        # 4. Ngày T1 hôm sau: boughtQuantity=0, t1BuyQuantity=2000
+        m4 = handler._position_metrics({
+            "symbol": "PDR",
+            "quantity": 0,
+            "sellableQuantity": 0,
+            "boughtQuantity": 0,
+            "t1BuyQuantity": 2000,
+            "t2BuyQuantity": 0,
+        })
+        self.assertEqual(m4["quantity"], 2000)
+        self.assertEqual(m4["sellable"], 0)
+
+        # 5. Đang có sẵn 1000 bán được + hôm nay mua thêm 2000 (boughtQuantity=2000, t2BuyQuantity=2000)
+        m5 = handler._position_metrics({
+            "symbol": "PDR",
+            "quantity": 1000,
+            "sellableQuantity": 1000,
+            "boughtQuantity": 2000,
+            "t1BuyQuantity": 0,
+            "t2BuyQuantity": 2000,
+        })
+        self.assertEqual(m5["quantity"], 3000)
+        self.assertEqual(m5["sellable"], 1000)
+
+        # 6. Đang có sẵn 1000 bán được + hôm qua mua 1000 (t1=1000) + hôm nay mua 2000 (t0=2000, t2=2000)
+        m6 = handler._position_metrics({
+            "symbol": "PDR",
+            "quantity": 1000,
+            "sellableQuantity": 1000,
+            "boughtQuantity": 2000,
+            "t1BuyQuantity": 1000,
+            "t2BuyQuantity": 2000,
+        })
+        self.assertEqual(m6["quantity"], 4000)
+        self.assertEqual(m6["sellable"], 1000)
+
     @patch("common.api.ssi.client.send_request")
     def test_handle_cash_balance_service(self, mock_send):
         mock_send.return_value = {
