@@ -5,7 +5,7 @@ from apps.stock.services import DownloadService
 from apps.trading.service.helper import adding_idicator
 import requests
 import pandas as pd
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, time as dt_time
 import pytz
 import threading
 import time
@@ -47,10 +47,10 @@ class VNIndexManager:
                     download_status=DownloadStatusEnum.NEW.value
                 )
                 
-                # Patch realtime data
+                # Patch realtime data (luôn chạy để chuẩn hóa/lọc nến giả kể cả khi chưa có matchPrice)
                 vnindex_info = DownloadService.get_stock_info(vnindex_stock.symbol, None)
-                if vnindex_info and 'matchPrice' in vnindex_info:
-                    patch_realtime_data(df, vnindex_info['matchPrice'], chart_type)
+                match_price = vnindex_info.get('matchPrice') if isinstance(vnindex_info, dict) else None
+                patch_realtime_data(df, match_price, chart_type)
                 
                 # Tính toán chỉ số (truyền chart_type để phân biệt timeframe)
                 adding_idicator(df, chart_type=chart_type)
@@ -83,15 +83,17 @@ def download_data_stock_only(stock: Stock, trading_chart_type: CandleEnum, follo
         stock_data_trading = DownloadService.download_data_single(
             stock=stock, chart_type=trading_chart_type, download_status=DownloadStatusEnum.NEW.value)
         
-        # Patch realtime data for Stock
+        # Patch realtime data for Stock (luôn chạy để chuẩn hóa/lọc nến giả kể cả khi chưa có matchPrice)
+        match_price = None
         try:
             stock_info = DownloadService.get_stock_info(stock.symbol, None)
-            if stock_info and 'matchPrice' in stock_info:
-                match_price = stock_info['matchPrice']
-                patch_realtime_data(stock_data_following, match_price, following_chart_type)
-                patch_realtime_data(stock_data_trading, match_price, trading_chart_type)
+            if isinstance(stock_info, dict):
+                match_price = stock_info.get('matchPrice')
         except Exception as e:
-            print(f"Error patching Stock realtime data: {e}")
+            print(f"Error getting Stock realtime info: {e}")
+
+        patch_realtime_data(stock_data_following, match_price, following_chart_type)
+        patch_realtime_data(stock_data_trading, match_price, trading_chart_type)
 
         adding_idicator(stock_data_following, chart_type=following_chart_type)
         adding_idicator(stock_data_trading, chart_type=trading_chart_type)
@@ -101,86 +103,182 @@ def download_data_stock_only(stock: Stock, trading_chart_type: CandleEnum, follo
         print(f"Error in download_data_stock_only for {stock.symbol}: {e}")
         return None, None
 
-def patch_realtime_data(df, match_price, chart_type):
-    if df is None or df.empty:
+def patch_realtime_data(df, match_price, chart_type, now_override=None):
+    """
+    Chuẩn hóa và cập nhật (in-place) nến realtime vào DataFrame `df` theo đúng
+    chuẩn Unix Epoch UTC của VNDirect (độc lập hoàn toàn với timezone của OS/container).
+
+    Xử lý triệt để các lỗi:
+    1. Lệch +7h trên container UTC do xóa tzinfo trước khi gọi .timestamp() (khiến
+       H1/M15/M5/M1 luôn bị append thêm 1 nến giả vào cuối df và đẩy D0 xuống D1).
+    2. Lệch ngày hoặc tạo 2 nến trùng cùng 1 ngày trên khung D1 (VNDirect dùng mốc
+       00:00:00 UTC cho nến ngày).
+    3. Nến giả `volume == 0` mà VNDirect tạo sẵn trước giờ mở cửa (09:00) hoặc cuối tuần.
+    4. Không append nến intraday giả ngoài giờ giao dịch (trước 09:00, nghỉ trưa, sau đóng cửa, cuối tuần).
+    """
+    if df is None or df.empty or 'time' not in df.columns:
         return
 
     try:
-        # timezone
-        tz = pytz.timezone('Asia/Ho_Chi_Minh')
-        now = datetime.now(tz)
-        
-        chart_type_val = chart_type.value if isinstance(chart_type, CandleEnum) else chart_type
-        start_time = None  # Khởi tạo để tránh UnboundLocalError
-        
+        chart_type_val = chart_type.value if hasattr(chart_type, 'value') else chart_type
         if chart_type_val == CandleEnum.W1.value:
             # ── W1: KHÔNG patch realtime ──
             # download_data_weekly đã tự aggregate D1 data (bao gồm hôm nay nếu thị trường mở),
             # hình thành nến tuần với close = close D1 cuối cùng của tuần → khớp TradingView.
-            # Nếu patch thêm matchPrice vào close của nến tuần → stoch_rsi/macd tính sai,
-            # gây lệch D0/D1/D2 so với thực tế trên sàn.
             return
-        elif chart_type_val == CandleEnum.D1.value:
-            start_time = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        elif chart_type_val == CandleEnum.H1.value:
-            start_time = now.replace(minute=0, second=0, microsecond=0)
+
+        tz_vn = pytz.timezone('Asia/Ho_Chi_Minh')
+        if now_override is None:
+            now_vn = datetime.now(tz_vn)
+        elif now_override.tzinfo is None:
+            now_vn = tz_vn.localize(now_override)
+        else:
+            now_vn = now_override.astimezone(tz_vn)
+
+        # 1. Chuẩn hóa in-place: ép int64, sắp xếp tăng dần theo time và loại bỏ trùng lặp
+        df['time'] = df['time'].astype('int64')
+        df.sort_values('time', inplace=True)
+        df.drop_duplicates(subset=['time'], keep='last', inplace=True)
+        df.reset_index(drop=True, inplace=True)
+        if df.empty:
+            return
+
+        is_weekday = now_vn.weekday() < 5
+        now_t = now_vn.time()
+
+        # Parse match_price an toàn
+        try:
+            price = float(match_price) if match_price is not None else 0.0
+        except (TypeError, ValueError):
+            price = 0.0
+
+        # 2. Xử lý riêng cho D1 (mốc 00:00:00 UTC của ngày giao dịch VN)
+        if chart_type_val == CandleEnum.D1.value:
+            current_candle_ts = int(
+                datetime(now_vn.year, now_vn.month, now_vn.day, 0, 0, 0, tzinfo=pytz.UTC).timestamp()
+            )
+            # Chỉ số ngày theo lịch Việt Nam (UTC+7 cố định, không có DST)
+            today_vn_day_idx = (current_candle_ts + 7 * 3600) // 86400
+            candle_vn_day_idx = (df['time'] + 7 * 3600) // 86400
+
+            # Trước giờ mở cửa (< 09:00) hoặc cuối tuần: xóa nến stub volume=0 của hôm nay/tương lai
+            if not is_weekday or now_t < dt_time(9, 0):
+                if 'volume' in df.columns:
+                    stub_mask = (candle_vn_day_idx >= today_vn_day_idx) & (df['volume'].fillna(0) <= 0)
+                    if stub_mask.any():
+                        df.drop(index=df.index[stub_mask], inplace=True)
+                        df.reset_index(drop=True, inplace=True)
+                return
+
+            if price <= 0 or df.empty:
+                return
+
+            # Chuẩn hóa đơn vị giá (đồng <-> nghìn đồng)
+            last_idx = df.index[-1]
+            last_close = float(df.at[last_idx, 'close'])
+            if last_close > 0:
+                ratio = price / last_close
+                if ratio > 100:
+                    price = price / 1000.0
+                elif ratio < 0.01:
+                    price = price * 1000.0
+
+            for col in ('open', 'high', 'low', 'close'):
+                if col in df.columns and not pd.api.types.is_float_dtype(df[col]):
+                    df[col] = df[col].astype('float64')
+
+            same_day_indices = df.index[candle_vn_day_idx == today_vn_day_idx].tolist()
+            if same_day_indices:
+                # Nếu lỡ có >1 nến cùng ngày VN, bỏ nến trùng trước đó in-place
+                if len(same_day_indices) > 1:
+                    df.drop(index=same_day_indices[:-1], inplace=True)
+                    df.reset_index(drop=True, inplace=True)
+                    candle_vn_day_idx = (df['time'] + 7 * 3600) // 86400
+                    same_day_indices = df.index[candle_vn_day_idx == today_vn_day_idx].tolist()
+
+                idx = same_day_indices[-1]
+                df.at[idx, 'close'] = price
+                df.at[idx, 'high'] = max(float(df.at[idx, 'high']), price)
+                df.at[idx, 'low'] = min(float(df.at[idx, 'low']), price)
+            else:
+                # Chỉ append nến D1 mới trong khung giờ giao dịch (09:00 - 15:00) để tránh tạo nến giả ngày lễ/ngoài giờ
+                last_ts = int(df.at[last_idx, 'time'])
+                if last_ts < current_candle_ts and dt_time(9, 0) <= now_t <= dt_time(15, 0):
+                    new_row = {
+                        'time': current_candle_ts,
+                        'open': price,
+                        'high': price,
+                        'low': price,
+                        'close': price,
+                        'volume': 0,
+                    }
+                    for col in df.columns:
+                        if col not in new_row:
+                            new_row[col] = df.at[last_idx, col]
+                    df.loc[len(df)] = new_row
+            return
+
+        # 3. Xử lý các khung Intraday: H1, M15, M5, M1
+        # Giữ nguyên tzinfo=Asia/Ho_Chi_Minh (KHÔNG xóa tzinfo) để .timestamp() luôn ra đúng Unix Epoch UTC
+        if chart_type_val == CandleEnum.H1.value:
+            start_time = now_vn.replace(minute=0, second=0, microsecond=0)
         elif chart_type_val == CandleEnum.M15.value:
-            minute = (now.minute // 15) * 15
-            start_time = now.replace(minute=minute, second=0, microsecond=0)
+            minute = (now_vn.minute // 15) * 15
+            start_time = now_vn.replace(minute=minute, second=0, microsecond=0)
         elif chart_type_val == CandleEnum.M5.value:
-            minute = (now.minute // 5) * 5
-            start_time = now.replace(minute=minute, second=0, microsecond=0)
+            minute = (now_vn.minute // 5) * 5
+            start_time = now_vn.replace(minute=minute, second=0, microsecond=0)
         elif chart_type_val == CandleEnum.M1.value:
-            start_time = now.replace(second=0, microsecond=0)
-        
-        if start_time is None:
+            start_time = now_vn.replace(second=0, microsecond=0)
+        else:
             return
 
-        # Đảm bảo start_time là naive timestamp đại diện cho giờ VN để khớp với hệ thống (ngoại trừ W1)
-        if chart_type_val != CandleEnum.W1.value:
-            if hasattr(start_time, 'tzinfo') and start_time.tzinfo is not None:
-                start_time = start_time.replace(tzinfo=None)
-            
-        current_candle_ts = int(start_time.timestamp())
-        
-        last_idx = df.index[-1]
-        
-        # --- Normalization Logic ---
-        last_close = df.at[last_idx, 'close']
-        if last_close > 0:
-            ratio = match_price / last_close
-            if ratio > 100:
-                match_price = match_price / 1000
-            elif ratio < 0.01:
-                match_price = match_price * 1000
-        # ---------------------------
+        if not is_weekday or now_t < dt_time(9, 0) or price <= 0:
+            return
 
-        # Tìm xem trong df đã có nến cho mốc thời gian này chưa
-        # (Sử dụng list index để an toàn)
-        existing_indices = df.index[df['time'].astype(int) == current_candle_ts].tolist()
-        
+        current_candle_ts = int(start_time.timestamp())
+        last_idx = df.index[-1]
+
+        # Chuẩn hóa đơn vị giá (đồng <-> nghìn đồng)
+        last_close = float(df.at[last_idx, 'close'])
+        if last_close > 0:
+            ratio = price / last_close
+            if ratio > 100:
+                price = price / 1000.0
+            elif ratio < 0.01:
+                price = price * 1000.0
+
+        for col in ('open', 'high', 'low', 'close'):
+            if col in df.columns and not pd.api.types.is_float_dtype(df[col]):
+                df[col] = df[col].astype('float64')
+
+        existing_indices = df.index[df['time'] == current_candle_ts].tolist()
         if existing_indices:
             idx = existing_indices[-1]
-            df.at[idx, 'close'] = match_price
-            df.at[idx, 'high'] = max(df.at[idx, 'high'], match_price)
-            df.at[idx, 'low'] = min(df.at[idx, 'low'], match_price)
+            df.at[idx, 'close'] = price
+            df.at[idx, 'high'] = max(float(df.at[idx, 'high']), price)
+            df.at[idx, 'low'] = min(float(df.at[idx, 'low']), price)
         else:
+            # Chỉ append nến intraday mới khi đang trong phiên giao dịch hợp lệ
+            in_trading_session = (
+                (dt_time(9, 0) <= now_t < dt_time(11, 30))
+                or (dt_time(13, 0) <= now_t <= dt_time(14, 46))
+            )
             last_ts = int(df.at[last_idx, 'time'])
-            if last_ts < current_candle_ts:
-                # Append nến mới
+            if in_trading_session and last_ts < current_candle_ts:
                 new_row = {
                     'time': current_candle_ts,
-                    'open': match_price,
-                    'high': match_price,
-                    'low': match_price,
-                    'close': match_price,
+                    'open': price,
+                    'high': price,
+                    'low': price,
+                    'close': price,
                     'volume': 0,
                 }
                 for col in df.columns:
                     if col not in new_row:
                         new_row[col] = df.at[last_idx, col]
                 df.loc[len(df)] = new_row
-            
+
     except Exception as e:
         print(f"Error in patch_realtime_data: {e}")
 

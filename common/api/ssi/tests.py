@@ -432,3 +432,196 @@ class LadderPricesTest(TestCase):
         buy_with_sens = calculate_ladder_prices(44.65, 0.4, 0.1, 6, "B", min_price=40.0, existing_prices={44.2})
         self.assertNotIn(44.2, buy_with_sens)
         self.assertEqual(len(buy_with_sens), len(set(buy_with_sens)))
+
+
+def _load_patch_realtime_data():
+    """Load patch_realtime_data từ apps/trading/service/download.py không cần khởi tạo Django DB."""
+    import importlib.util
+    import os
+    import sys
+    import types
+    import pandas  # noqa: F401 - pre-import để patch.dict không unload pandas/numpy
+    import pytz  # noqa: F401
+    import requests  # noqa: F401
+    from apps.configuration.candle.enums import CandleEnum  # noqa: F401
+
+    module_path = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "..", "apps", "trading", "service", "download.py")
+    )
+    stub_stock_models = types.ModuleType("apps.stock.models")
+    stub_stock_models.Stock = object
+    stub_stock_enums = types.ModuleType("apps.stock.enums")
+    stub_stock_enums.DownloadStatusEnum = SimpleNamespace(NEW=SimpleNamespace(value="NEW"))
+    stub_stock_services = types.ModuleType("apps.stock.services")
+    stub_stock_services.DownloadService = object
+    stub_helper = types.ModuleType("apps.trading.service.helper")
+    stub_helper.adding_idicator = lambda *a, **kw: None
+
+    stubs = {
+        "apps.stock.models": stub_stock_models,
+        "apps.stock.enums": stub_stock_enums,
+        "apps.stock.services": stub_stock_services,
+        "apps.trading.service.helper": stub_helper,
+    }
+    with patch.dict(sys.modules, stubs):
+        spec = importlib.util.spec_from_file_location("_test_download_module", module_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.patch_realtime_data
+
+
+class PatchRealtimeDataTest(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.patch_realtime_data = staticmethod(_load_patch_realtime_data())
+
+    def test_h1_matches_existing_candle_no_fake_append(self):
+        from datetime import datetime
+        import pandas as pd
+        import pytz
+        from apps.configuration.candle.enums import CandleEnum
+
+        tz_vn = pytz.timezone("Asia/Ho_Chi_Minh")
+        # 2026-12-07 09:00 VN = 02:00 UTC (1796608800), 10:00 VN = 03:00 UTC (1796612400)
+        ts_09 = int(tz_vn.localize(datetime(2026, 12, 7, 9, 0, 0)).timestamp())
+        ts_10 = int(tz_vn.localize(datetime(2026, 12, 7, 10, 0, 0)).timestamp())
+        df = pd.DataFrame([
+            {"time": ts_09, "open": 54.8, "high": 55.3, "low": 54.7, "close": 55.2, "volume": 100000},
+            {"time": ts_10, "open": 55.2, "high": 55.2, "low": 55.0, "close": 55.1, "volume": 50000},
+        ])
+        now_vn = tz_vn.localize(datetime(2026, 12, 7, 10, 50, 17))
+        # Truyền giá 55000 (đồng) để kiểm tra luôn bước chuẩn hóa về 55.0 (nghìn đồng)
+        self.patch_realtime_data(df, 55000, CandleEnum.H1, now_override=now_vn)
+
+        # Phải giữ nguyên 2 nến (KHÔNG append nến giả +7h), D1 vẫn là nến 09:00 VN
+        self.assertEqual(len(df), 2)
+        self.assertEqual(int(df.iloc[-2]["time"]), ts_09)
+        self.assertAlmostEqual(float(df.iloc[-2]["close"]), 55.2)
+        self.assertEqual(int(df.iloc[-1]["time"]), ts_10)
+        self.assertAlmostEqual(float(df.iloc[-1]["close"]), 55.0)
+        self.assertAlmostEqual(float(df.iloc[-1]["low"]), 55.0)
+
+    def test_m5_matches_and_appends_within_session(self):
+        from datetime import datetime
+        import pandas as pd
+        import pytz
+        from apps.configuration.candle.enums import CandleEnum
+
+        tz_vn = pytz.timezone("Asia/Ho_Chi_Minh")
+        ts_1425 = int(tz_vn.localize(datetime(2026, 12, 7, 14, 25, 0)).timestamp())
+        ts_1430 = int(tz_vn.localize(datetime(2026, 12, 7, 14, 30, 0)).timestamp())
+        ts_1445 = int(tz_vn.localize(datetime(2026, 12, 7, 14, 45, 0)).timestamp())
+
+        # Trường hợp 1: chưa có nến 14:30 -> append đúng 1 nến 14:30 VN (07:30 UTC)
+        df = pd.DataFrame([
+            {"time": ts_1425, "open": 55.0, "high": 55.1, "low": 54.9, "close": 55.0, "volume": 12000},
+        ])
+        self.patch_realtime_data(df, 55.4, CandleEnum.M5, now_override=tz_vn.localize(datetime(2026, 12, 7, 14, 32, 10)))
+        self.assertEqual(len(df), 2)
+        self.assertEqual(int(df.iloc[-1]["time"]), ts_1430)
+        self.assertAlmostEqual(float(df.iloc[-1]["close"]), 55.4)
+
+        # Trường hợp 2: đã có nến 14:45 -> update in-place, không append
+        df2 = pd.DataFrame([
+            {"time": ts_1445, "open": 55.1, "high": 55.2, "low": 55.0, "close": 55.1, "volume": 20000},
+        ])
+        self.patch_realtime_data(df2, 55.5, CandleEnum.M5, now_override=tz_vn.localize(datetime(2026, 12, 7, 14, 45, 45)))
+        self.assertEqual(len(df2), 1)
+        self.assertAlmostEqual(float(df2.iloc[-1]["close"]), 55.5)
+        self.assertAlmostEqual(float(df2.iloc[-1]["high"]), 55.5)
+
+    def test_intraday_no_append_outside_trading_hours(self):
+        from datetime import datetime
+        import pandas as pd
+        import pytz
+        from apps.configuration.candle.enums import CandleEnum
+
+        tz_vn = pytz.timezone("Asia/Ho_Chi_Minh")
+        ts_1100 = int(tz_vn.localize(datetime(2026, 12, 7, 11, 0, 0)).timestamp())
+        base_rows = [{"time": ts_1100, "open": 55.0, "high": 55.2, "low": 54.9, "close": 55.1, "volume": 30000}]
+
+        for dt_case in (
+            datetime(2026, 12, 7, 8, 45, 0),   # Trước giờ mở cửa
+            datetime(2026, 12, 7, 12, 15, 0),  # Nghỉ trưa
+            datetime(2026, 12, 7, 16, 0, 0),   # Sau giờ đóng cửa
+            datetime(2026, 12, 5, 10, 30, 0),  # Thứ 7
+        ):
+            df = pd.DataFrame(base_rows)
+            self.patch_realtime_data(df, 56.0, CandleEnum.H1, now_override=tz_vn.localize(dt_case))
+            self.assertEqual(len(df), 1, f"Không được append nến giả lúc {dt_case}")
+
+    def test_d1_removes_preopen_zero_volume_stub_candle(self):
+        from datetime import datetime
+        import pandas as pd
+        import pytz
+        from apps.configuration.candle.enums import CandleEnum
+
+        tz_vn = pytz.timezone("Asia/Ho_Chi_Minh")
+        ts_dec04 = int(datetime(2026, 12, 4, 0, 0, 0, tzinfo=pytz.UTC).timestamp())
+        ts_dec07 = int(datetime(2026, 12, 7, 0, 0, 0, tzinfo=pytz.UTC).timestamp())
+        ts_dec08 = int(datetime(2026, 12, 8, 0, 0, 0, tzinfo=pytz.UTC).timestamp())
+
+        df = pd.DataFrame([
+            {"time": ts_dec04, "open": 53.5, "high": 54.2, "low": 53.4, "close": 54.0, "volume": 2000000},
+            {"time": ts_dec07, "open": 54.2, "high": 55.4, "low": 54.1, "close": 55.3, "volume": 2500000},
+            {"time": ts_dec08, "open": 55.3, "high": 55.3, "low": 55.3, "close": 55.3, "volume": 0},
+        ])
+        # Lúc 08:56 sáng 08/12 (trước giờ mở cửa), kể cả khi match_price=None
+        self.patch_realtime_data(df, None, CandleEnum.D1, now_override=tz_vn.localize(datetime(2026, 12, 8, 8, 56, 0)))
+
+        self.assertEqual(len(df), 2)
+        self.assertEqual(int(df.iloc[-1]["time"]), ts_dec07)
+        self.assertEqual(int(df.iloc[-2]["time"]), ts_dec04)
+
+    def test_d1_updates_same_day_in_place_and_no_duplicate(self):
+        from datetime import datetime
+        import pandas as pd
+        import pytz
+        from apps.configuration.candle.enums import CandleEnum
+
+        tz_vn = pytz.timezone("Asia/Ho_Chi_Minh")
+        ts_dec04 = int(datetime(2026, 12, 4, 0, 0, 0, tzinfo=pytz.UTC).timestamp())
+        ts_dec07_utc = int(datetime(2026, 12, 7, 0, 0, 0, tzinfo=pytz.UTC).timestamp())
+
+        df = pd.DataFrame([
+            {"time": ts_dec04, "open": 53.5, "high": 54.2, "low": 53.4, "close": 54.0, "volume": 2000000},
+            {"time": ts_dec07_utc, "open": 54.2, "high": 55.2, "low": 54.1, "close": 55.0, "volume": 1000000},
+        ])
+        self.patch_realtime_data(df, 55.6, CandleEnum.D1, now_override=tz_vn.localize(datetime(2026, 12, 7, 10, 50, 17)))
+
+        self.assertEqual(len(df), 2)
+        self.assertEqual(int(df.iloc[-1]["time"]), ts_dec07_utc)
+        self.assertAlmostEqual(float(df.iloc[-1]["close"]), 55.6)
+        self.assertAlmostEqual(float(df.iloc[-1]["high"]), 55.6)
+
+        # Trường hợp chưa có nến hôm nay trong giờ giao dịch -> append đúng 1 nến mốc 00:00 UTC
+        df_missing = pd.DataFrame([
+            {"time": ts_dec04, "open": 53.5, "high": 54.2, "low": 53.4, "close": 54.0, "volume": 2000000},
+        ])
+        self.patch_realtime_data(df_missing, 54.8, CandleEnum.D1, now_override=tz_vn.localize(datetime(2026, 12, 7, 10, 15, 0)))
+        self.assertEqual(len(df_missing), 2)
+        self.assertEqual(int(df_missing.iloc[-1]["time"]), ts_dec07_utc)
+        self.assertAlmostEqual(float(df_missing.iloc[-1]["close"]), 54.8)
+
+        # Sau 15:00 (ví dụ ngày lễ trùng ngày thường) không append nến giả
+        df_holiday = pd.DataFrame([
+            {"time": ts_dec04, "open": 53.5, "high": 54.2, "low": 53.4, "close": 54.0, "volume": 2000000},
+        ])
+        self.patch_realtime_data(df_holiday, 54.0, CandleEnum.D1, now_override=tz_vn.localize(datetime(2026, 12, 7, 16, 0, 0)))
+        self.assertEqual(len(df_holiday), 1)
+
+    def test_w1_untouched(self):
+        from datetime import datetime
+        import pandas as pd
+        import pytz
+        from apps.configuration.candle.enums import CandleEnum
+
+        tz_vn = pytz.timezone("Asia/Ho_Chi_Minh")
+        ts_week = int(tz_vn.localize(datetime(2026, 12, 7, 0, 0, 0)).timestamp())
+        df = pd.DataFrame([
+            {"time": ts_week, "open": 54.0, "high": 55.0, "low": 53.5, "close": 54.5, "volume": 5000000},
+        ])
+        self.patch_realtime_data(df, 60.0, CandleEnum.W1, now_override=tz_vn.localize(datetime(2026, 12, 7, 10, 50, 0)))
+        self.assertEqual(len(df), 1)
+        self.assertAlmostEqual(float(df.iloc[-1]["close"]), 54.5)
