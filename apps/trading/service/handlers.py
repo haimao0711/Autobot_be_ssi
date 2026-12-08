@@ -3097,6 +3097,11 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
             latest_stoch_rsi_following  = stock_data_following.iloc[-1]['stoch_rsi']
             current_rsi_following  = stock_data_following.iloc[-1]['rsi']
             previous_rsi_following = stock_data_following.iloc[-2]['rsi']
+            following_chart_label = (
+                following_chart_type_sell.value
+                if hasattr(following_chart_type_sell, 'value')
+                else str(following_candle_sell)
+            )
             take_profit_type = ''
             if  ( (percentage_loss >= take_profit_percent and use_take_profit_trigger) 
                  or (use_take_profit_first_part_two and percentage_loss >= percent_take_profit_sell_first_two) 
@@ -3114,18 +3119,29 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                 # Chốt lãi khi stoch_rsi hiện tại >= 
                 logger.info(f'Chốt lãi khi stoch_rsi hiện tại >= {symbol}')
                 is_take_profit, percent_take_profit = True, percent_stoch_rsi_to_take_profit
-                messages_take_profit=f'Bắt đầu chạy chart hành động chốt lãi lần 1 {symbol} vì stoch_rsi(chart theo dõi) hiện tại({latest_stoch_rsi_following}) >= stoch rsi cấu hình({value_stoch_rsi_to_take_profit})'
+                messages_take_profit = (
+                    f'Bắt đầu chạy chart hành động chốt lãi lần 1 {symbol} '
+                    f'vì stoch_rsi(chart theo dõi {following_chart_label}) hiện tại({latest_stoch_rsi_following}) >= '
+                    f'stoch rsi cấu hình({value_stoch_rsi_to_take_profit})'
+                )
                 take_profit_type = 'Bán một phần khi stoch_rsi >='
             elif use_bolinger_a_part_to_take_profit and price_current >= upper_bolinger:
                 # Chốt lãi khi giá hiện tại chạm bolllinger
                 logger.info(f'Chốt lãi khi giá hiện tại chạm bolllinger {symbol}')    
-                is_take_profit, percent_take_profit, messages_take_profit = should_take_profit_bolinger(symbol, trading_config, price_current, upper_bolinger )
+                is_take_profit, percent_take_profit, messages_take_profit = should_take_profit_bolinger(
+                    symbol, trading_config, price_current, upper_bolinger, following_chart_label=following_chart_label
+                )
                 take_profit_type = 'Bán một phần khi chạm bollinger trên'
             if use_rsi_decrease_to_take_profit and current_rsi_following < previous_rsi_following:
                 # Chốt lãi khi giá rsi giảm
                 logger.info(f'Chốt lãi khi giá rsi giảm {symbol}')                
                 is_take_profit, percent_take_profit = True, percent_rsi_decrease_to_take_profit
-                messages_take_profit=f'Bắt đầu chạy chart hành động chốt lãi lần 1 {symbol} vì RSI(chart theo dõi) giảm, RSI D1: {previous_rsi_following} > RSI D0: {current_rsi_following}'
+                messages_take_profit = (
+                    f'Bắt đầu chạy chart hành động chốt lãi lần 1 {symbol} '
+                    f'vì RSI(chart theo dõi {following_chart_label}) giảm, '
+                    f'RSI {following_chart_label} (nến trước): {previous_rsi_following} > '
+                    f'RSI {following_chart_label} (hiện tại): {current_rsi_following}'
+                )
                 take_profit_type = 'Bán một phần khi RSI giảm'
             volume_take_profit = min(int(volume_balance_purchased * percent_take_profit), int(volume_balance_trade))
             volume_take_profit = ((volume_take_profit + 99) // 100) * 100     

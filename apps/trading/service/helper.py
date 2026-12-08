@@ -1212,12 +1212,14 @@ def should_take_profit_bolinger(
     symbol: str,
     config: Configuration,
     price_current: float,
-    upper_bolinger: float
+    upper_bolinger: float,
+    following_chart_label: str = ''
 ):  
     is_take_profit = False
     use_bolinger_a_part_to_take_profit = config.stock_config_use_bolinger_a_part_to_take_profit
     percent_profit = 0
-    messages_take_profit = f'Bắt đầu chạy chart hành động chốt lãi lần 1 {symbol} vì giá hiện tại: {price_current} >= bollinger trên(chart theo dõi): {upper_bolinger}'    
+    chart_suffix = f' {following_chart_label}' if following_chart_label else ''
+    messages_take_profit = f'Bắt đầu chạy chart hành động chốt lãi lần 1 {symbol} vì giá hiện tại: {price_current} >= bollinger trên(chart theo dõi{chart_suffix}): {upper_bolinger}'    
     if use_bolinger_a_part_to_take_profit:
         is_take_profit = use_bolinger_a_part_to_take_profit
         percent_profit = config.stock_config_percent_bolinger_a_part_to_take_profit
