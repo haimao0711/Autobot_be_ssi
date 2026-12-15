@@ -768,3 +768,101 @@ class PatchRealtimeDataTest(TestCase):
         self.patch_realtime_data(df, 60.0, CandleEnum.W1, now_override=tz_vn.localize(datetime(2026, 12, 7, 10, 50, 0)))
         self.assertEqual(len(df), 1)
         self.assertAlmostEqual(float(df.iloc[-1]["close"]), 54.5)
+
+
+def _load_discord_sender_module():
+    """Load apps/telegram/sender.py không cần khởi tạo Django DB."""
+    import importlib.util
+    import os
+    import sys
+    import types
+    import requests  # noqa: F401
+    from common.signal.enums import SignalTelegramEnum  # noqa: F401
+    from apps.telegram.enum.enums import MessageTypeEnum  # noqa: F401
+    from apps.telegram import messages as _tg_messages  # noqa: F401
+
+    module_path = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "..", "apps", "telegram", "sender.py")
+    )
+    stub_user_models = types.ModuleType("apps.authencation.user.models")
+    stub_user_models.User = object
+
+    with patch.dict(sys.modules, {"apps.authencation.user.models": stub_user_models}):
+        spec = importlib.util.spec_from_file_location("_test_discord_sender_module", module_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+
+class DiscordSenderTest(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.sender = _load_discord_sender_module()
+
+    def setUp(self):
+        # Reset local rate-limit state và tránh gọi Redis thật trong unit test
+        self.sender._local_next_ts.clear()
+        self.sender._redis_unavailable_until = float("inf")
+
+    def test_split_discord_message_long_multiline_and_single_line(self):
+        lines = [f"Dong {i}: " + ("A" * 100) for i in range(30)]
+        long_msg = "\n".join(lines)
+        chunks = self.sender._split_discord_message(long_msg, max_len=1950)
+        self.assertGreaterEqual(len(chunks), 2)
+        for ch in chunks:
+            self.assertLessEqual(len(ch), 1950)
+        self.assertEqual("\n".join(chunks), long_msg)
+
+        # Single line > 1950 chars
+        huge_line = "X" * 4200
+        chunks2 = self.sender._split_discord_message(huge_line, max_len=1950)
+        self.assertEqual(len(chunks2), 3)
+        self.assertEqual("".join(chunks2), huge_line)
+
+    def test_429_retries_after_long_cooldown_and_succeeds(self):
+        resp_429 = MagicMock(status_code=429, headers={})
+        resp_429.json.return_value = {"retry_after": 12.5}
+        resp_204 = MagicMock(status_code=204, headers={"X-RateLimit-Remaining": "4", "X-RateLimit-Reset-After": "1.5"})
+
+        mock_session = MagicMock()
+        mock_session.post.side_effect = [resp_429, resp_204]
+
+        with patch.object(self.sender.time, "sleep") as mock_sleep:
+            ok = self.sender._send_webhook_chunk(mock_session, "https://discord.com/api/webhooks/test/429", "hello")
+            self.assertTrue(ok)
+            self.assertEqual(mock_session.post.call_count, 2)
+            # Đảm bảo đã sleep đúng retry_after (~12.65s) và không bị cắt ở 10s như code cũ
+            slept_values = [call[0][0] for call in mock_sleep.call_args_list]
+            self.assertTrue(any(v >= 12.5 for v in slept_values))
+
+    def test_permanent_4xx_fails_fast_without_retry(self):
+        for code in (400, 401, 403, 404):
+            resp_err = MagicMock(status_code=code, text="Bad Request", headers={})
+            mock_session = MagicMock()
+            mock_session.post.return_value = resp_err
+            with patch.object(self.sender.time, "sleep") as mock_sleep:
+                ok = self.sender._send_webhook_chunk(mock_session, f"https://discord.com/api/webhooks/test/{code}", "bad")
+                self.assertFalse(ok)
+                self.assertEqual(mock_session.post.call_count, 1)
+                mock_sleep.assert_not_called()
+
+    def test_transient_5xx_retries_and_succeeds(self):
+        resp_502 = MagicMock(status_code=502, text="Bad Gateway", headers={})
+        resp_204 = MagicMock(status_code=204, headers={"X-RateLimit-Remaining": "3"})
+        mock_session = MagicMock()
+        mock_session.post.side_effect = [resp_502, resp_204]
+
+        with patch.object(self.sender.time, "sleep") as mock_sleep:
+            ok = self.sender._send_webhook_chunk(mock_session, "https://discord.com/api/webhooks/test/502", "retry-ok")
+            self.assertTrue(ok)
+            self.assertEqual(mock_session.post.call_count, 2)
+            self.assertTrue(mock_sleep.called)
+
+    def test_proactive_pacing_on_remaining_zero(self):
+        url = "https://discord.com/api/webhooks/test/pacing"
+        resp_204 = MagicMock(status_code=204, headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "3.5"})
+        before = self.sender.time.time()
+        self.sender._update_pacing_from_headers(url, resp_204)
+        next_ts = self.sender._get_webhook_next_ts(url)
+        self.assertGreaterEqual(next_ts - before, 3.5)
