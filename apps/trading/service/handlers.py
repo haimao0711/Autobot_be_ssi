@@ -3892,9 +3892,9 @@ def trading(user: User, vps_account: Account, symbol: str) -> None:
     logger.info(f'List list_symbols_process_trading của user {user.username} : {list_symbols_process_trading} ')
     logger.info(f'List buy_following_only (phút trước) của user {user.username} : {list_buy_following_prev} ')
     message_process_trading = (
-        f'⚡ **Danh sách các mã đang hoạt động:** {list_symbol_is_trading}\n'
-        f'👀 **Danh sách các mã đang theo dõi:** {list_symbols_process_trading}\n'
-        f'🎯 **Danh sách các mã đủ điều kiện mua (chart theo dõi):** {list_buy_following_prev}'
+        f'⚡ *Danh sách các mã đang hoạt động:* {list_symbol_is_trading}\n'
+        f'👀 *Danh sách các mã đang theo dõi:* {list_symbols_process_trading}\n'
+        f'🎯 *Danh sách các mã đủ điều kiện mua (chart theo dõi):* {list_buy_following_prev}'
     )
     send_message_telegram(user, MessageTypeEnum.OVERALL, message_process_trading)
     trading_configurations(
