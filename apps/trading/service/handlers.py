@@ -2491,8 +2491,8 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
             if is_buy_following and not is_buy:
                 send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_buy, **buy_attrs)
             
-            if symbol in ['VND', 'PVS','TPB', 'VIB', 'TCB', 'EIB']:
-                send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_buy, **buy_attrs)
+            # if symbol in ['VND', 'PVS','TPB', 'VIB', 'TCB', 'EIB']:
+            #     send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_buy, **buy_attrs)
             is_send_order_buy = False   
             if status_buy == SignalTelegramEnum.BUY_SUCCESS:
                 logger.info(f'bắt đầu hàm đặt lệnh buy {symbol} (Đã có lock từ đầu)')                
@@ -3761,8 +3761,6 @@ def trading(user: User, vps_account: Account, symbol: str) -> None:
         for config in configurations_is_trading
     ]
     logger.info(f'List symbol_is_trading của user {user.username}: {list_symbol_is_trading}  ')
-    message_is_trading = f'Danh sách các mã đang hoạt động: {list_symbol_is_trading}  '
-    send_message_telegram(user, MessageTypeEnum.OVERALL, message_is_trading) 
     configurations_handle_trading = [
         config for config in user_configurations
         if (trading_config := config.get("trading_config")) 
@@ -3807,8 +3805,11 @@ def trading(user: User, vps_account: Account, symbol: str) -> None:
         for config in configurations_handle_trading
     ]
     logger.info(f'List list_symbols_process_trading của user {user.username} : {list_symbols_process_trading} ')
-    message_process_trading = f'Danh sách các mã đang theo dõi: {list_symbols_process_trading}  '
-    send_message_telegram(user, MessageTypeEnum.OVERALL, message_process_trading) 
+    message_process_trading = (
+        f'Danh sách các mã đang hoạt động: {list_symbol_is_trading}\n'
+        f'Danh sách các mã đang theo dõi: {list_symbols_process_trading}'
+    )
+    send_message_telegram(user, MessageTypeEnum.OVERALL, message_process_trading)
     trading_configurations(user, configurations_handle_trading, vps_account, percent_buy_trade)
 
 
