@@ -397,6 +397,149 @@ class SSIHandlerTest(TestCase):
         self.assertEqual(m6["quantity"], 4000)
         self.assertEqual(m6["sellable"], 1000)
 
+    def test_position_metrics_csv_sell_and_buy_t1_scenarios(self):
+        # Kịch bản thực tế CSV: có sẵn 500, Thứ 6 mua thêm 600 (T1), Thứ 2 bán 500 (T0 bán) -> phải còn 600, sellable=0
+        # 1a. SSI trả quantity=600 (đã trừ 500 bán, gộp 600 T1), soldQuantity=500, t2SellQuantity=500, t1BuyQuantity=600
+        c1 = handler._position_metrics({
+            "symbol": "CSV",
+            "quantity": 600,
+            "sellableQuantity": 0,
+            "soldQuantity": 500,
+            "t2SellQuantity": 500,
+            "t1BuyQuantity": 600,
+        })
+        self.assertEqual(c1["quantity"], 600)
+        self.assertEqual(c1["sellable"], 0)
+
+        # 1b. SSI trả quantity=1100 (chưa trừ 500 bán, gộp 600 T1)
+        c2 = handler._position_metrics({
+            "symbol": "CSV",
+            "quantity": 1100,
+            "sellableQuantity": 0,
+            "soldQuantity": 500,
+            "t2SellQuantity": 500,
+            "t1BuyQuantity": 600,
+        })
+        self.assertEqual(c2["quantity"], 600)
+        self.assertEqual(c2["sellable"], 0)
+
+        # 1c. SSI trả quantity=500 (chỉ hàng đã về chưa trừ bán), t1BuyQuantity=600
+        c3 = handler._position_metrics({
+            "symbol": "CSV",
+            "quantity": 500,
+            "sellableQuantity": 0,
+            "soldQuantity": 500,
+            "t2SellQuantity": 500,
+            "t1BuyQuantity": 600,
+        })
+        self.assertEqual(c3["quantity"], 600)
+        self.assertEqual(c3["sellable"], 0)
+
+        # 1d. SSI trả quantity=0 (đã trừ 500 bán khỏi settled), t1BuyQuantity=600
+        c4 = handler._position_metrics({
+            "symbol": "CSV",
+            "quantity": 0,
+            "sellableQuantity": 0,
+            "soldQuantity": 500,
+            "t2SellQuantity": 500,
+            "t1BuyQuantity": 600,
+        })
+        self.assertEqual(c4["quantity"], 600)
+        self.assertEqual(c4["sellable"], 0)
+
+        # 2. sellableQuantity=0 KHÔNG được fallback nhầm sang tradableQuantity
+        c_trad = handler._position_metrics({
+            "symbol": "CSV",
+            "quantity": 600,
+            "sellableQuantity": 0,
+            "tradableQuantity": 600,
+            "t1BuyQuantity": 600,
+        })
+        self.assertEqual(c_trad["quantity"], 600)
+        self.assertEqual(c_trad["sellable"], 0)
+
+        # 3. Mua gom 2 phiên bằng nhau (2000 đã về + 2000 T1) -> phải là 4000, không bị xóa t1
+        c_eq = handler._position_metrics({
+            "symbol": "CSV",
+            "quantity": 2000,
+            "sellableQuantity": 2000,
+            "t1BuyQuantity": 2000,
+        })
+        self.assertEqual(c_eq["quantity"], 4000)
+        self.assertEqual(c_eq["sellable"], 2000)
+
+        # 4. Bán hết 500 CP trong ngày (không có T1/T2), dù totalQuantity vẫn là 500 -> qty=0
+        c_sold_all = handler._position_metrics({
+            "symbol": "CSV",
+            "quantity": 500,
+            "sellableQuantity": 0,
+            "soldQuantity": 500,
+            "t2SellQuantity": 500,
+            "totalQuantity": 500,
+        })
+        self.assertEqual(c_sold_all["quantity"], 0)
+        self.assertEqual(c_sold_all["sellable"], 0)
+
+        # 5. Bán 1 phần 500 trên 2000 CP (cả trường hợp quantity chưa trừ lẫn đã trừ) -> 1500
+        c_part1 = handler._position_metrics({
+            "symbol": "CSV",
+            "quantity": 2000,
+            "sellableQuantity": 1500,
+            "soldQuantity": 500,
+            "t2SellQuantity": 500,
+            "totalQuantity": 2000,
+        })
+        self.assertEqual(c_part1["quantity"], 1500)
+        self.assertEqual(c_part1["sellable"], 1500)
+
+        c_part2 = handler._position_metrics({
+            "symbol": "CSV",
+            "quantity": 1500,
+            "sellableQuantity": 1500,
+            "soldQuantity": 500,
+            "t2SellQuantity": 500,
+        })
+        self.assertEqual(c_part2["quantity"], 1500)
+        self.assertEqual(c_part2["sellable"], 1500)
+
+        # 6. Đang treo lệnh bán 1000 chưa khớp (sellingQuantity=1000) + mua thêm 1000 T0 -> 3000, sellable=1000
+        c_open_sell = handler._position_metrics({
+            "symbol": "CSV",
+            "quantity": 2000,
+            "sellableQuantity": 1000,
+            "sellingQuantity": 1000,
+            "boughtQuantity": 1000,
+            "t2BuyQuantity": 1000,
+        })
+        self.assertEqual(c_open_sell["quantity"], 3000)
+        self.assertEqual(c_open_sell["sellable"], 1000)
+
+        # 7. Bán 1000 và mua lại 1000 cùng ngày Thứ 6, xem vào Thứ 2 (T1) -> phải còn 1000
+        c_flip = handler._position_metrics({
+            "symbol": "CSV",
+            "quantity": 1000,
+            "sellableQuantity": 0,
+            "t1SellQuantity": 1000,
+            "t1BuyQuantity": 1000,
+        })
+        self.assertEqual(c_flip["quantity"], 1000)
+        self.assertEqual(c_flip["sellable"], 0)
+
+    @patch("common.api.ssi.handler._get_positions")
+    def test_handle_stock_balance_aggregates_and_ignores_sold_out(self, mock_get_pos):
+        mock_get_pos.return_value = [
+            {"symbol": "CSV", "quantity": 400, "sellableQuantity": 400, "avgPrice": 40000, "marketPrice": 42000},
+            {"symbol": "CSV", "quantity": 200, "sellableQuantity": 0, "t1BuyQuantity": 200, "avgPrice": 43000, "marketPrice": 42000},
+            # Mã đã bán hết nhưng SSI vẫn giữ avgPrice > 0 -> không được đếm vào danh mục
+            {"symbol": "HPG", "quantity": 0, "sellableQuantity": 0, "avgPrice": 26000, "marketPrice": 26500},
+        ]
+        res = handler.handle_stock_balance_service("u", "0901351", "CSV", "", "", "", "S")
+        self.assertEqual(res["number_stock_existing"], 1)
+        self.assertEqual(res["symbols_existing"], ["CSV"])
+        self.assertEqual(res["stock_balance"]["actual_vol"], 600)
+        self.assertEqual(res["stock_balance"]["available_vol"], 400)
+        self.assertAlmostEqual(res["stock_balance"]["avg_price"], 41.0)
+
     @patch("common.api.ssi.client.send_request")
     def test_handle_cash_balance_service(self, mock_send):
         mock_send.return_value = {

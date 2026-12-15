@@ -49,33 +49,92 @@ class ConfigurationOverviewServices:
             return {}
 
     @staticmethod
+    def _aggregate_ssi_positions(positions, ssi_handler, log_prefix=None):
+        """Chuyển đổi và cộng gộp danh sách vị thế SSI theo từng mã cổ phiếu (symbol)."""
+        grouped = {}
+        for p in positions:
+            m = ssi_handler._position_metrics(p)
+            symbol = ssi_handler._first(p, 'symbol', 'instrumentID', 'stock_name', 'shareCode')
+            if not symbol:
+                continue
+            # Chỉ giữ mã còn nắm giữ thực tế hoặc còn khối lượng bán được
+            if m['quantity'] <= 0 and m['sellable'] <= 0:
+                continue
+            sym_str = str(symbol).strip().upper()
+            qty_i = int(m['quantity'])
+            sellable_i = int(m['sellable'])
+            t0_vol = int(m.get('t0_buy_vol', 0))
+            t1_vol = int(m.get('t1_buy_vol', 0))
+            t2_vol = int(m.get('t2_buy_vol', 0))
+            sold_pending_i = int(m.get('sold_pending', 0))
+            blocked_i = int(m.get('blocked_qty', 0))
+            on_hand_i = int(m.get('on_hand', 0))
+            avg_vnd = float(m.get('avg_price', 0) or 0)
+            price_vnd = float(m.get('price', 0) or 0)
+            gain_loss_pct = float(m.get('gain_loss_pct', 0) or 0)
+
+            if log_prefix:
+                logger.info(
+                    f"{log_prefix} Vị thế thực tế từ sàn SSI -> Mã: {sym_str} | "
+                    f"volume_buy (actual_vol): {qty_i} | volume_trade (avaiable_vol): {sellable_i} | "
+                    f"on_hand: {on_hand_i} | sold_pending: {sold_pending_i} | blocked: {blocked_i} | "
+                    f"t0: {t0_vol} | t1: {t1_vol} | t2: {t2_vol} | "
+                    f"avg_price: {ssi_handler._from_vnd(avg_vnd)} | gain_loss: {round(gain_loss_pct, 2)}%"
+                )
+
+            if sym_str not in grouped:
+                grouped[sym_str] = {
+                    'symbol': sym_str,
+                    'actual_vol': qty_i,
+                    'avaiable_vol': sellable_i,
+                    'avg_price': ssi_handler._from_vnd(avg_vnd),
+                    'gain_loss_per': round(gain_loss_pct, 2),
+                    'market_price': ssi_handler._from_vnd(price_vnd),
+                    't1_buy_vol': t1_vol,
+                    't2_buy_vol': t2_vol,
+                    '_cost_sum': avg_vnd * qty_i if (avg_vnd > 0 and qty_i > 0) else 0.0,
+                    '_cost_qty': qty_i if (avg_vnd > 0 and qty_i > 0) else 0,
+                    '_price_vnd': price_vnd,
+                }
+            else:
+                g = grouped[sym_str]
+                g['actual_vol'] += qty_i
+                g['avaiable_vol'] += sellable_i
+                g['t1_buy_vol'] += t1_vol
+                g['t2_buy_vol'] += t2_vol
+                if avg_vnd > 0 and qty_i > 0:
+                    g['_cost_sum'] += avg_vnd * qty_i
+                    g['_cost_qty'] += qty_i
+                if price_vnd > 0 and g['_price_vnd'] <= 0:
+                    g['_price_vnd'] = price_vnd
+                    g['market_price'] = ssi_handler._from_vnd(price_vnd)
+                if g['_cost_qty'] > 0:
+                    w_avg_vnd = g['_cost_sum'] / g['_cost_qty']
+                    g['avg_price'] = ssi_handler._from_vnd(w_avg_vnd)
+                    if g['_price_vnd'] > 0 and w_avg_vnd > 0:
+                        g['gain_loss_per'] = round((g['_price_vnd'] - w_avg_vnd) / w_avg_vnd * 100, 2)
+
+        result = []
+        for g in grouped.values():
+            g.pop('_cost_sum', None)
+            g.pop('_cost_qty', None)
+            g.pop('_price_vnd', None)
+            result.append(g)
+        return result
+
+    @staticmethod
     def get_stock_balance(user):
         """Lấy danh mục cổ phiếu thực tế từ sàn giao dịch (SSI/VPS) của user."""
         vps_account = AccountService.get_account_by_user(user)
         if not vps_account:
             return []
-        stock_balance_data = []
         try:
             from common.api.ssi import handler as ssi_handler
             positions = ssi_handler._get_positions(vps_account)
-            for p in positions:
-                m = ssi_handler._position_metrics(p)
-                symbol = ssi_handler._first(p, 'symbol', 'instrumentID', 'stock_name', 'shareCode')
-                if not symbol:
-                    continue
-                if m['quantity'] <= 0 and m['sellable'] <= 0 and m['avg_price'] <= 0:
-                    continue
-                stock_balance_data.append({
-                    'symbol': str(symbol).strip().upper(),
-                    'actual_vol': int(m['quantity']),
-                    'avaiable_vol': int(m['sellable']),
-                    'avg_price': ssi_handler._from_vnd(m['avg_price']),
-                    'gain_loss_per': round(m['gain_loss_pct'], 2),
-                    'market_price': ssi_handler._from_vnd(m['price']),
-                })
+            return ConfigurationOverviewServices._aggregate_ssi_positions(positions, ssi_handler)
         except Exception as e:
             logger.error(f"Error get_stock_balance for user {user.id}: {e}")
-        return stock_balance_data
+            return []
 
     @staticmethod
     def invalidate_user_config_cache(user_id):
@@ -193,34 +252,9 @@ class ConfigurationOverviewServices:
                         # Dùng chung logic với handle_stock_balance_service để số liệu nhất quán
                         from common.api.ssi import handler as ssi_handler
                         positions = ssi_handler._get_positions(vps_account)
-                        for p in positions:
-                            m = ssi_handler._position_metrics(p)
-                            symbol = ssi_handler._first(p, 'symbol', 'instrumentID', 'stock_name', 'shareCode')
-                            if not symbol:
-                                continue
-                            if m['quantity'] <= 0 and m['sellable'] <= 0 and m['avg_price'] <= 0:
-                                continue
-                            sym_str = str(symbol).strip().upper()
-                            t1_vol = int(m.get('t1_buy_vol', 0))
-                            t2_vol = int(m.get('t2_buy_vol', 0))
-                            logger.info(
-                                f"[/api/config/stock] Vị thế thực tế từ sàn SSI -> Mã: {sym_str} | "
-                                f"volume_buy (actual_vol): {int(m['quantity'])} | "
-                                f"volume_trade (avaiable_vol): {int(m['sellable'])} | "
-                                f"t1BuyQuantity: {t1_vol} | t2BuyQuantity: {t2_vol} | "
-                                f"avg_price: {ssi_handler._from_vnd(m['avg_price'])} | "
-                                f"gain_loss: {round(m['gain_loss_pct'], 2)}%"
-                            )
-                            stock_balance_data.append({
-                                'symbol': sym_str,
-                                'actual_vol': int(m['quantity']),
-                                'avaiable_vol': int(m['sellable']),
-                                'avg_price': ssi_handler._from_vnd(m['avg_price']),
-                                'gain_loss_per': round(m['gain_loss_pct'], 2),
-                                'market_price': ssi_handler._from_vnd(m['price']),
-                                't1_buy_vol': t1_vol,
-                                't2_buy_vol': t2_vol,
-                            })
+                        stock_balance_data = ConfigurationOverviewServices._aggregate_ssi_positions(
+                            positions, ssi_handler, log_prefix="[/api/config/stock]"
+                        )
                         if stock_balance_data:
                             ssi_cache.set(cache_key_pos, json.dumps(stock_balance_data), timeout=15)
                     except Exception as e:

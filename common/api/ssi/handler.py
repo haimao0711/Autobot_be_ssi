@@ -1005,78 +1005,108 @@ def _position_metrics(p: dict) -> dict:
 
     Trả về: quantity, sellable, price, avg_price, market_value, gain_loss, gain_loss_oneday, gain_loss_pct.
     """
-    symbol = str(_first(p, "symbol", "instrumentID", "stock_name", default="")).strip().upper()
+    symbol = str(_first(p, "symbol", "instrumentID", "stock_name", "shareCode", default="")).strip().upper()
 
-    # 1. Khối lượng đã về tài khoản (on_hand / quantity)
-    on_hand = _num(_first(p, 
-        "quantity", "onHand", "balance", "settledQuantity", "settledQty", 
-        "usableQuantity", "usable", default=0
-    ))
-    sellable = _num(_first(p, 
-        "sellableQuantity", "sellableQty", "sellable", "available", "availableQty", 
-        "availableQuantity", "avaiable_vol", "volume_trade", "usableQuantity", "usable", default=0
-    ))
-    if sellable <= 0:
-        sellable = _num(_first(p, "tradableQuantity", "tradableQty", default=0))
+    # 1. Khối lượng hiện có (on_hand / quantity) và khối lượng khả dụng có thể bán (sellable)
+    on_hand = max(0.0, _num(_first(
+        p,
+        "quantity", "onHand", "balance", "settledQuantity", "settledQty",
+        "usableQuantity", "usable", default=0,
+    ), 0))
 
-    # 2. Khối lượng đã bán đang chờ chuyển giao thanh toán (chưa bị trừ khỏi quantity tại VSD)
-    sold_pending = _num(_first(p, "soldQuantity", "soldQty", default=0)) + \
-                   _num(_first(p, "t1SellQuantity", "t1SellQty", default=0)) + \
-                   _num(_first(p, "t2SellQuantity", "t2SellQty", default=0))
+    # Chỉ fallback sang tradableQuantity khi API KHÔNG có trường sellableQuantity (default=None),
+    # tuyệt đối không fallback khi SSI đã trả rõ ràng sellableQuantity == 0 (ví dụ hàng T0 hoặc đang treo bán hết).
+    sellable_raw = _first(
+        p,
+        "sellableQuantity", "sellableQty", "sellable",
+        "available", "availableQty", "availableQuantity",
+        "avaiable_vol", "volume_trade", "usableQuantity", "usable",
+        default=None,
+    )
+    if sellable_raw is not None:
+        sellable = max(0.0, _num(sellable_raw, 0))
+    else:
+        sellable = max(0.0, _num(_first(p, "tradableQuantity", "tradableQty", default=0), 0))
 
-    settled_actual = max(0.0, on_hand - sold_pending)
+    # Khối lượng đã về tài khoản nhưng đang bị phong tỏa / cầm cố / treo lệnh bán chưa khớp (vẫn thuộc sở hữu)
+    blocked_qty = (
+        max(0.0, _num(_first(p, "blockQuantity", "blockQty", "blockedQuantity", "block", default=0), 0))
+        + max(0.0, _num(_first(p, "mortgage", "mortgageQuantity", "mortgageQty", default=0), 0))
+        + max(0.0, _num(_first(p, "holdForTrade", "holdQuantity", "holdQty", "restrictedQuantity", default=0), 0))
+        + max(0.0, _num(_first(
+            p, "sellingQuantity", "sellingQty", "pendingSell", "pendingSellQuantity", "sellUnmatched", default=0
+        ), 0))
+    )
 
-    # 3. Khối lượng mua mới trong ngày hôm nay (T0)
-    t0 = _num(_first(p, "boughtQuantity", "buyingQuantity", "buyT0", "t0", "t0Quantity", "t0Qty", default=0))
+    # 2. Khối lượng đã bán khớp chờ chuyển giao thanh toán (chống cộng đúp soldQuantity + t2SellQuantity)
+    sold_t0 = max(0.0, _num(_first(p, "soldQuantity", "soldQty", "sellT0", default=0), 0))
+    sold_t1 = max(0.0, _num(_first(p, "t1SellQuantity", "t1SellQty", "sellT1", default=0), 0))
+    sold_t2 = max(0.0, _num(_first(p, "t2SellQuantity", "t2SellQty", "sellT2", default=0), 0))
+    today_sell = max(sold_t0, sold_t2)
+    sold_pending = sold_t1 + today_sell
 
-    # 4. Khối lượng mua chờ về T1, T2, T3
-    t1 = _num(_first(p, "t1BuyQuantity", "buyT1", "t1", "t1Quantity", "t1Qty", default=0))
-    t2 = _num(_first(p, "t2BuyQuantity", "buyT2", "t2", "t2Quantity", "t2Qty", default=0))
-    t3 = _num(_first(p, "t3BuyQuantity", "buyT3", "t3", "t3Quantity", "t3Qty", default=0))
+    # Chỉ trừ phần sold_pending chưa được SSI trừ sẵn trong on_hand (không bao giờ trừ lẹm vào sellable + blocked_qty)
+    owned_settled_floor = sellable + blocked_qty
+    excess_over_settled = max(0.0, on_hand - owned_settled_floor)
+    deduct_sell = min(excess_over_settled, sold_pending)
+    settled_actual = max(0.0, on_hand - deduct_sell)
+
+    # 3. Khối lượng mua mới trong ngày hôm nay (T0) và mua chờ về T1, T2, T3
+    t0 = max(0.0, _num(_first(p, "boughtQuantity", "buyingQuantity", "buyT0", "t0", "t0Quantity", "t0Qty", default=0), 0))
+    t1 = max(0.0, _num(_first(
+        p, "t1BuyQuantity", "buyT1", "t1", "t1Quantity", "t1Qty", "receivingT1", "receiveT1", default=0
+    ), 0))
+    t2 = max(0.0, _num(_first(
+        p, "t2BuyQuantity", "buyT2", "t2", "t2Quantity", "t2Qty", "receivingT2", "receiveT2", default=0
+    ), 0))
+    t3 = max(0.0, _num(_first(p, "t3BuyQuantity", "buyT3", "t3", "t3Quantity", "t3Qty", default=0), 0))
 
     # Trong chu kỳ T+2 của TTCK Việt Nam, cổ phiếu mua khớp trong phiên hôm nay (T0 / boughtQuantity)
     # thường được SSI ghi nhận đồng thời vào cả t2BuyQuantity -> dùng max(t0, t2) để tránh cộng đúp x2.
     today_buy = max(t0, t2)
     t_waiting_all = t1 + today_buy + t3
+    if t_waiting_all <= 0:
+        t_waiting_all = max(0.0, _num(_first(
+            p, "receivingQuantity", "receivingQty", "pendingBuyQuantity", "pendingBuy", "waitReceive", default=0
+        ), 0))
 
-    # Tránh cộng trùng khi:
-    # (a) SSI đã gộp sẵn hàng mua chưa về (T0/T1/T2) vào trường quantity/onHand (khi đó settled_actual > sellable),
-    # (b) Hàng T1 vừa về khả dụng trong ngày nhưng SSI chưa kịp reset t1BuyQuantity về 0.
-    unsettled_in_on_hand = max(0.0, settled_actual - sellable)
-    if unsettled_in_on_hand > 0 and t_waiting_all > 0:
-        waiting_actual = max(0.0, t_waiting_all - unsettled_in_on_hand)
-    elif on_hand > 0 and t_waiting_all > 0:
-        t1_effective = 0.0 if (t1 > 0 and today_buy == 0 and (t1 == sellable or t1 == on_hand)) else t1
-        waiting_actual = t1_effective + today_buy + t3
-    else:
-        waiting_actual = t_waiting_all
+    # Phần hàng mua chưa về đã được SSI gộp sẵn trong settled_actual (chính là phần vượt lên trên sellable + blocked_qty)
+    unsettled_in_on_hand = max(0.0, settled_actual - owned_settled_floor)
+    waiting_actual = max(0.0, t_waiting_all - unsettled_in_on_hand)
 
     qty = settled_actual + waiting_actual
 
-    # Tổng khối lượng từ trường tổng của sàn SSI (nếu có)
-    total_qty_raw = _first(p, 
-        "totalQuantity", "totalQty", "holdingQuantity", "holdingQty", "total", 
-        "totalHold", "holding", "holdQty", "volume", "totalVol", "vol", 
+    # Fallback trường tổng chỉ dùng khi chưa tính được qty và không có bán chờ thanh toán
+    # (tránh trường tổng cũ của sàn kéo ngược qty lên sau khi đã bán khớp trong ngày)
+    total_qty_raw = _first(
+        p,
+        "totalQuantity", "totalQty", "holdingQuantity", "holdingQty",
+        "totalHold", "holdQty", "totalVol",
         "actual_vol", "volume_buy", "longQty", "net", "secQty", "shareQty",
-        "shares", "totalShares", "qtty", "matchQty", "execQty", default=None
+        "totalShares", "qtty", default=None,
     )
-    if total_qty_raw is not None and _num(total_qty_raw) > 0:
-        qty = max(qty, _num(total_qty_raw))
-    elif qty <= 0:
-        qty = _num(_first(p, "longQty", "net", "actual_vol", "volume_buy", "secBalance", "shareBalance", default=0))
+    if qty <= 0 and sold_pending <= 0:
+        if total_qty_raw is not None and _num(total_qty_raw) > 0:
+            qty = _num(total_qty_raw)
+        else:
+            qty = max(0.0, _num(_first(p, "secBalance", "shareBalance", default=0), 0))
 
     # Đảm bảo tính nhất quán logic: Khối lượng bán được (sellable) không bao giờ vượt quá tổng sở hữu (qty)
     if sellable > qty:
-        if 0 < on_hand < sellable:
-            # Trường hợp sellable bị lấy nhầm từ trường tổng (như tradableQuantity), còn on_hand là lượng khả dụng
+        if 0 < on_hand < sellable and sellable_raw is None:
+            # Trường hợp sellable bị lấy nhầm từ fallback tradableQuantity, còn on_hand là lượng khả dụng
             qty = sellable
             sellable = on_hand
         else:
-            qty = max(qty, sellable)
-    if symbol and (qty > 0 or sellable > 0):
+            qty = sellable
+
+    if symbol and (qty > 0 or sellable > 0 or sold_pending > 0 or t_waiting_all > 0):
         logger.debug(
-            "[SSI POSITION METRICS] %s | on_hand=%s, sellable=%s, sold_pending=%s, t0=%s, t1=%s, t2=%s, t3=%s, total_raw=%s -> qty=%s",
-            symbol, int(on_hand), int(sellable), int(sold_pending), int(t0), int(t1), int(t2), int(t3), total_qty_raw, int(qty),
+            "[SSI POSITION METRICS] %s | on_hand=%s, sellable=%s, blocked=%s, sold_pending=%s "
+            "(s0=%s,s1=%s,s2=%s), t0=%s, t1=%s, t2=%s, t3=%s, total_raw=%s -> qty=%s",
+            symbol, int(on_hand), int(sellable), int(blocked_qty), int(sold_pending),
+            int(sold_t0), int(sold_t1), int(sold_t2), int(t0), int(t1), int(t2), int(t3),
+            total_qty_raw, int(qty),
         )
     price = _unit_vnd(_first(p, "marketPrice", "lastPrice", "currentPrice", "closePrice",
                              "matchPrice", "price", default=0))
@@ -1128,6 +1158,7 @@ def _position_metrics(p: dict) -> dict:
         "market_value": market_value, "gain_loss": gain_loss,
         "gain_loss_oneday": gain_loss_oneday, "gain_loss_pct": gain_pct,
         "t1_buy_vol": t1, "t2_buy_vol": t2, "t0_buy_vol": t0, "on_hand": on_hand,
+        "sold_pending": sold_pending, "blocked_qty": blocked_qty,
     }
 
 
@@ -1149,7 +1180,8 @@ def handle_stock_balance_service(user_account, trade_account, symbol, url, sessi
     def avail(p):
         return metrics[id(p)]["sellable"]
 
-    existing = [p for p in positions if vol(p) > 0 or avail(p) > 0 or metrics[id(p)]["avg_price"] > 0]
+    # Chỉ tính mã còn khối lượng sở hữu hoặc khả dụng (không tính mã đã bán hết nhưng còn avgPrice > 0)
+    existing = [p for p in positions if vol(p) > 0 or avail(p) > 0]
     total_buy = sum(vol(p) for p in existing)
     total_trade = sum(avail(p) for p in existing)
     percent_buy_trade = (total_trade / total_buy * 100) if total_buy else 0
@@ -1163,35 +1195,60 @@ def handle_stock_balance_service(user_account, trade_account, symbol, url, sessi
     }
 
     symbol_upper = str(symbol or "").strip().upper()
+    matched_metrics = []
     for p in positions:
-        p_symbol = str(_first(p, "symbol", "instrumentID", "stock_name", default="")).strip().upper()
+        p_symbol = str(_first(p, "symbol", "instrumentID", "stock_name", "shareCode", default="")).strip().upper()
         if p_symbol == symbol_upper:
             m = metrics[id(p)]
-            stock_balance = {
-                "symbol": symbol,
-                "account": trade_account,
-                "avg_price": _from_vnd(m["avg_price"]),
-                "ceil_price": UNKNOWN_CEIL_PRICE,
-                "floor_price": UNKNOWN_FLOOR_PRICE,
-                "actual_vol": m["quantity"],
-                "available_vol": m["sellable"],
-                "value": m["market_value"],
-                "percentage_loss": m["gain_loss_pct"],
-                "value_loss": m["gain_loss"],
-                "t1_buy_vol": m.get("t1_buy_vol", 0),
-                "t2_buy_vol": m.get("t2_buy_vol", 0),
-            }
-            logger.info(
-                f"[SSI STOCK BALANCE] {symbol} (TK {trade_account}): actual_vol={stock_balance['actual_vol']}, "
-                f"available_vol={stock_balance['available_vol']}, t1BuyQuantity={stock_balance['t1_buy_vol']}, "
-                f"t2BuyQuantity={stock_balance['t2_buy_vol']}"
-            )
-            break
+            if m["quantity"] > 0 or m["sellable"] > 0:
+                matched_metrics.append(m)
 
+    if matched_metrics:
+        agg_qty = sum(m["quantity"] for m in matched_metrics)
+        agg_sellable = sum(m["sellable"] for m in matched_metrics)
+        agg_mv = sum(m["market_value"] for m in matched_metrics)
+        agg_gl = sum(m["gain_loss"] for m in matched_metrics)
+        agg_t1 = sum(m.get("t1_buy_vol", 0) for m in matched_metrics)
+        agg_t2 = sum(m.get("t2_buy_vol", 0) for m in matched_metrics)
+        weighted_cost = sum(m["avg_price"] * m["quantity"] for m in matched_metrics if m["avg_price"] > 0 and m["quantity"] > 0)
+        weighted_qty = sum(m["quantity"] for m in matched_metrics if m["avg_price"] > 0 and m["quantity"] > 0)
+        agg_avg = (weighted_cost / weighted_qty) if weighted_qty > 0 else matched_metrics[0]["avg_price"]
+        if len(matched_metrics) == 1:
+            agg_pct = matched_metrics[0]["gain_loss_pct"]
+        elif weighted_cost > 0:
+            agg_pct = (agg_gl / weighted_cost) * 100
+        else:
+            agg_pct = matched_metrics[0]["gain_loss_pct"]
+
+        stock_balance = {
+            "symbol": symbol,
+            "account": trade_account,
+            "avg_price": _from_vnd(agg_avg),
+            "ceil_price": UNKNOWN_CEIL_PRICE,
+            "floor_price": UNKNOWN_FLOOR_PRICE,
+            "actual_vol": agg_qty,
+            "available_vol": agg_sellable,
+            "value": agg_mv,
+            "percentage_loss": agg_pct,
+            "value_loss": agg_gl,
+            "t1_buy_vol": agg_t1,
+            "t2_buy_vol": agg_t2,
+        }
+        logger.info(
+            f"[SSI STOCK BALANCE] {symbol} (TK {trade_account}): actual_vol={stock_balance['actual_vol']}, "
+            f"available_vol={stock_balance['available_vol']}, t1BuyQuantity={stock_balance['t1_buy_vol']}, "
+            f"t2BuyQuantity={stock_balance['t2_buy_vol']}"
+        )
+
+    existing_symbols = list(dict.fromkeys(
+        str(_first(p, "symbol", "instrumentID", "stock_name", "shareCode")).strip().upper()
+        for p in existing
+        if _first(p, "symbol", "instrumentID", "stock_name", "shareCode")
+    ))
     return {
-        "number_stock_existing": len(existing),
+        "number_stock_existing": len(existing_symbols),
         "stock_balance": stock_balance,
-        "symbols_existing": [str(_first(p, "symbol", "instrumentID", "stock_name")).strip() for p in existing if _first(p, "symbol", "instrumentID", "stock_name")],
+        "symbols_existing": existing_symbols,
         "percent_buy_trade": percent_buy_trade,
     }
 
