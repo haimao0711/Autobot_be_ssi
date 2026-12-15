@@ -44,6 +44,7 @@ from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import threading
+import uuid
 import logging
 logger = logging.getLogger(__name__)
 
@@ -2286,7 +2287,88 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
         send_message_telegram(user, MessageTypeEnum.ACT, message_cancel)
         revert_status_request_trade(user, stock_id, reset_is_trading=False)
 
-def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account: Account, percent_buy_trade: float):
+_BUY_FOLLOWING_TTL_SECONDS = 180  # 3 phút: đủ cho phút kế tiếp, tự làm sạch khi nghỉ trưa / sang ngày mới
+_BUY_FOLLOWING_FALLBACK_LOCK = threading.Lock()
+_BUY_FOLLOWING_FALLBACK_LAST_KEY = {}   # {user_id: cycle_key}
+_BUY_FOLLOWING_FALLBACK_BUCKETS = {}    # {cycle_key: (expire_ts, set_of_symbols)}
+
+
+def _rotate_buy_following_cycle(user_id):
+    """Đầu mỗi lượt chạy phút mới:
+    - Đọc danh sách mã thỏa mãn `is_buy_following and not is_buy` của lượt phút trước.
+    - Khởi tạo 1 `cycle_key` hoàn toàn mới cho lượt hiện tại để không trộn dữ liệu giữa 2 phút.
+    """
+    last_ptr_key = f"trading:buy_following_last_key:{user_id}"
+    current_cycle_key = f"trading:buy_following_only:{user_id}:{int(time.time() * 1000)}:{uuid.uuid4().hex[:6]}"
+    prev_symbols = []
+
+    try:
+        import redis
+        r = redis.StrictRedis.from_url(
+            'redis://redis:6379/0',
+            socket_connect_timeout=2,
+            socket_timeout=2,
+            decode_responses=True,
+        )
+        prev_key = r.get(last_ptr_key)
+        if prev_key:
+            raw_members = r.smembers(prev_key) or set()
+            prev_symbols = sorted(str(s) for s in raw_members if s)
+        r.set(last_ptr_key, current_cycle_key, ex=_BUY_FOLLOWING_TTL_SECONDS)
+        return prev_symbols, current_cycle_key
+    except Exception as e:
+        logger.warning(f"[buy_following_cycle] Redis fallback sang memory cho user {user_id}: {e}")
+
+    now_ts = time.time()
+    with _BUY_FOLLOWING_FALLBACK_LOCK:
+        expired_keys = [k for k, (exp, _) in _BUY_FOLLOWING_FALLBACK_BUCKETS.items() if exp <= now_ts]
+        for k in expired_keys:
+            _BUY_FOLLOWING_FALLBACK_BUCKETS.pop(k, None)
+
+        prev_key = _BUY_FOLLOWING_FALLBACK_LAST_KEY.get(user_id)
+        if prev_key and prev_key in _BUY_FOLLOWING_FALLBACK_BUCKETS:
+            exp, syms = _BUY_FOLLOWING_FALLBACK_BUCKETS[prev_key]
+            if exp > now_ts:
+                prev_symbols = sorted(syms)
+
+        _BUY_FOLLOWING_FALLBACK_LAST_KEY[user_id] = current_cycle_key
+        _BUY_FOLLOWING_FALLBACK_BUCKETS[current_cycle_key] = (now_ts + _BUY_FOLLOWING_TTL_SECONDS, set())
+
+    return prev_symbols, current_cycle_key
+
+
+def _record_buy_following_symbol(cycle_key: str, symbol: str) -> None:
+    """Ghi nhận mã thỏa mãn `if is_buy_following and not is_buy` vào bucket riêng của lượt chạy hiện tại."""
+    if not cycle_key or not symbol:
+        return
+    sym = str(symbol).strip().upper()
+    if not sym:
+        return
+
+    try:
+        import redis
+        r = redis.StrictRedis.from_url(
+            'redis://redis:6379/0',
+            socket_connect_timeout=2,
+            socket_timeout=2,
+            decode_responses=True,
+        )
+        pipe = r.pipeline()
+        pipe.sadd(cycle_key, sym)
+        pipe.expire(cycle_key, _BUY_FOLLOWING_TTL_SECONDS)
+        pipe.execute()
+        return
+    except Exception as e:
+        logger.warning(f"[buy_following_cycle] Redis ghi {sym} lỗi, fallback sang memory: {e}")
+
+    now_ts = time.time()
+    with _BUY_FOLLOWING_FALLBACK_LOCK:
+        _, syms = _BUY_FOLLOWING_FALLBACK_BUCKETS.get(cycle_key, (now_ts + _BUY_FOLLOWING_TTL_SECONDS, set()))
+        syms.add(sym)
+        _BUY_FOLLOWING_FALLBACK_BUCKETS[cycle_key] = (now_ts + _BUY_FOLLOWING_TTL_SECONDS, syms)
+
+
+def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account: Account, percent_buy_trade: float, buy_following_key: str = None):
     # Khởi tạo stock_id = None để tránh lỗi nếu exception xảy ra trước khi khởi tạo
     stock_id = None
     try:        
@@ -2489,6 +2571,7 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                 "start_time_order": start_time_order,
             }
             if is_buy_following and not is_buy:
+                _record_buy_following_symbol(buy_following_key, stock.name)
                 send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_buy, **buy_attrs)
             
             # if symbol in ['VND', 'PVS','TPB', 'VIB', 'TCB', 'EIB']:
@@ -3643,7 +3726,7 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
         connection.close()
 
 
-def  trading_configurations(user: User, configurations: object, vps_account: Account, percent_buy_trade: float) -> None:
+def  trading_configurations(user: User, configurations: object, vps_account: Account, percent_buy_trade: float, buy_following_key: str = None) -> None:
     logger.info('Job trading_configurations is running...')
 
     # Lấy dữ liệu cần thiết
@@ -3713,6 +3796,7 @@ def  trading_configurations(user: User, configurations: object, vps_account: Acc
                 vnindex_stock, 
                 vps_account, 
                 percent_buy_trade,
+                buy_following_key=buy_following_key,
             )
         finally:
             # Đóng connections của thread hiện tại
@@ -3804,13 +3888,22 @@ def trading(user: User, vps_account: Account, symbol: str) -> None:
         config["stock"].name
         for config in configurations_handle_trading
     ]
+    list_buy_following_prev, current_buy_following_key = _rotate_buy_following_cycle(user.id)
     logger.info(f'List list_symbols_process_trading của user {user.username} : {list_symbols_process_trading} ')
+    logger.info(f'List buy_following_only (phút trước) của user {user.username} : {list_buy_following_prev} ')
     message_process_trading = (
         f'Danh sách các mã đang hoạt động: {list_symbol_is_trading}\n'
-        f'Danh sách các mã đang theo dõi: {list_symbols_process_trading}'
+        f'Danh sách các mã đang theo dõi: {list_symbols_process_trading}\n'
+        f'Danh sách các mã đủ điều kiện mua (chart theo dõi): {list_buy_following_prev}'
     )
     send_message_telegram(user, MessageTypeEnum.OVERALL, message_process_trading)
-    trading_configurations(user, configurations_handle_trading, vps_account, percent_buy_trade)
+    trading_configurations(
+        user,
+        configurations_handle_trading,
+        vps_account,
+        percent_buy_trade,
+        buy_following_key=current_buy_following_key,
+    )
 
 
 def trading_request(user: User, vps_account: Account, stock_id: str, symbol: str, request_buy: bool, request_sell: bool, volume_sell: str, is_use_chart_action: bool) -> bool:
