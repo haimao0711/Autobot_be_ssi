@@ -946,3 +946,84 @@ class HandTradeStateTest(TestCase):
         # Clear đúng token -> xóa sạch và trả về bình thường
         self.state.clear_take_profit_session(1, "VNM", expected_token=tok)
         self.assertFalse(self.state.has_active_take_profit_session(1, "VNM"))
+
+    def test_trading_scan_lock_prevents_overlap_and_validates_token(self):
+        self.assertFalse(self.state.is_trading_scan_locked(99))
+        tok1 = self.state.acquire_trading_scan_lock(99, ttl_seconds=55)
+        self.assertIsNotNone(tok1)
+        self.assertTrue(self.state.is_trading_scan_locked(99))
+
+        # Lượt mới đến khi lượt cũ chưa xong -> không chiếm được khóa
+        tok2 = self.state.acquire_trading_scan_lock(99, ttl_seconds=55)
+        self.assertIsNone(tok2)
+
+        # Nhả sai token không được giải phóng khóa
+        self.state.release_trading_scan_lock(99, "wrong-token")
+        self.assertTrue(self.state.is_trading_scan_locked(99))
+
+        # Nhả đúng token -> mở khóa cho lượt tiếp theo
+        self.state.release_trading_scan_lock(99, tok1)
+        self.assertFalse(self.state.is_trading_scan_locked(99))
+        tok3 = self.state.acquire_trading_scan_lock(99, ttl_seconds=55)
+        self.assertIsNotNone(tok3)
+        self.state.release_trading_scan_lock(99, tok3)
+
+    def test_bulk_vps_snapshot_and_raw_candle_cache(self):
+        import importlib.util
+        import os
+        import sys
+        import types
+        import pandas as pd
+        import pytz  # noqa: F401
+        import requests  # noqa: F401
+        from apps.configuration.candle.enums import CandleEnum
+
+        module_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "..", "apps", "trading", "service", "download.py")
+        )
+        stub_stock_models = types.ModuleType("apps.stock.models")
+        stub_stock_models.Stock = object
+        stub_stock_enums = types.ModuleType("apps.stock.enums")
+        stub_stock_enums.DownloadStatusEnum = SimpleNamespace(NEW=SimpleNamespace(value="NEW"))
+        stub_stock_services = types.ModuleType("apps.stock.services")
+        stub_stock_services.DownloadService = object
+        stub_helper = types.ModuleType("apps.trading.service.helper")
+        stub_helper.adding_idicator = lambda *a, **kw: None
+        stubs = {
+            "apps.stock.models": stub_stock_models,
+            "apps.stock.enums": stub_stock_enums,
+            "apps.stock.services": stub_stock_services,
+            "apps.trading.service.helper": stub_helper,
+        }
+        with patch.dict(sys.modules, stubs):
+            spec = importlib.util.spec_from_file_location("_test_download_opt_module", module_path)
+            dl_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(dl_mod)
+
+        # 1. Test download_market_snapshot_bulk
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status.return_value = None
+        mock_resp.json.return_value = [
+            {"sym": "VNM", "lastPrice": 52.3, "fBVol": "84030", "fSVolume": "74130", "c": 55.4, "f": 48.2},
+            {"sym": "PDR", "lastPrice": 0, "fBVol": "0", "fSVolume": "190", "c": 11.0, "f": 9.58},
+        ]
+        with patch.object(dl_mod._VPS_SESSION, "get", return_value=mock_resp) as mock_get:
+            snap = dl_mod.download_market_snapshot_bulk(["VNM", "PDR", "VNM"], batch_size=50)
+            self.assertEqual(mock_get.call_count, 1)
+            self.assertAlmostEqual(snap["VNM"]["matchPrice"], 52.3)
+            self.assertEqual(snap["VNM"]["buyForeignQtty"], "84030")
+            self.assertIsNone(snap["PDR"]["matchPrice"])
+
+        # 2. Test _StockRawCandleCache: cache D1/W1 (trả copy độc lập), KHÔNG cache H1/M5
+        dl_mod._StockRawCandleCache.clear()
+        df_d1 = pd.DataFrame([{"time": 1796601600, "open": 50.0, "high": 51.0, "low": 49.0, "close": 50.5, "volume": 1000}])
+        dl_mod._StockRawCandleCache.set("VNM", CandleEnum.D1.value, df_d1)
+        dl_mod._StockRawCandleCache.set("VNM", CandleEnum.H1.value, df_d1)
+
+        got_d1 = dl_mod._StockRawCandleCache.get("VNM", CandleEnum.D1.value)
+        self.assertIsNotNone(got_d1)
+        got_d1.at[0, "close"] = 99.9
+        # Bản trong cache gốc không bị sửa theo
+        self.assertAlmostEqual(float(dl_mod._StockRawCandleCache.get("VNM", CandleEnum.D1.value).at[0, "close"]), 50.5)
+        # Intraday H1 không được cache
+        self.assertIsNone(dl_mod._StockRawCandleCache.get("VNM", CandleEnum.H1.value))

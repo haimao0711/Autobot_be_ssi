@@ -4,11 +4,72 @@ from apps.stock.enums import DownloadStatusEnum
 from apps.stock.services import DownloadService
 from apps.trading.service.helper import adding_idicator
 import requests
+from requests.adapters import HTTPAdapter
 import pandas as pd
 from datetime import datetime, timedelta, time as dt_time
 import pytz
 import threading
 import time
+
+
+def _build_vps_session(pool_size: int = 40) -> requests.Session:
+    s = requests.Session()
+    adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
+    return s
+
+
+_VPS_SESSION = _build_vps_session(40)
+
+
+class _StockRawCandleCache:
+    """Cache nhẹ (in-memory, thread-safe) cho nến dài hạn W1 (180s) & D1 (55s).
+    Luôn trả bản `.copy()` để `patch_realtime_data` cập nhật giá khớp mới nhất mà không ảnh hưởng cache gốc.
+    Không cache khung intraday (H1/M15/M5/M1) để đảm bảo tín hiệu luôn cập nhật từng phút.
+    """
+    _TTL_BY_CHART = {
+        CandleEnum.W1.value: 180.0,
+        CandleEnum.D1.value: 55.0,
+    }
+    _MAX_ENTRIES = 600
+    _lock = threading.Lock()
+    _cache = {}  # {(symbol_upper, chart_val): (expire_ts, df)}
+
+    @classmethod
+    def get(cls, symbol: str, chart_val: str):
+        if chart_val not in cls._TTL_BY_CHART:
+            return None
+        key = (str(symbol or "").strip().upper(), chart_val)
+        now = time.time()
+        with cls._lock:
+            entry = cls._cache.get(key)
+            if entry and entry[0] > now:
+                return entry[1].copy()
+            if entry:
+                cls._cache.pop(key, None)
+        return None
+
+    @classmethod
+    def set(cls, symbol: str, chart_val: str, df) -> None:
+        ttl = cls._TTL_BY_CHART.get(chart_val)
+        if not ttl or df is None or df.empty:
+            return
+        key = (str(symbol or "").strip().upper(), chart_val)
+        now = time.time()
+        with cls._lock:
+            if len(cls._cache) >= cls._MAX_ENTRIES:
+                expired = [k for k, (exp, _) in cls._cache.items() if exp <= now]
+                for k in expired:
+                    cls._cache.pop(k, None)
+                if len(cls._cache) >= cls._MAX_ENTRIES:
+                    cls._cache.clear()
+            cls._cache[key] = (now + ttl, df.copy())
+
+    @classmethod
+    def clear(cls) -> None:
+        with cls._lock:
+            cls._cache.clear()
 
 class VNIndexManager:
     """
@@ -21,6 +82,9 @@ class VNIndexManager:
 
     @classmethod
     def get_data(cls, vnindex_stock, chart_type):
+        chart_val = chart_type.value if hasattr(chart_type, 'value') else chart_type
+        if not chart_type or str(chart_val).upper() == 'OFF':
+            return None
         now = time.time()
         
         # 1. Kiểm tra cache trước (không cần lock để nhanh)
@@ -73,31 +137,67 @@ class VNIndexManager:
         with cls._lock:
             cls._cache.clear()
 
-def download_data_stock_only(stock: Stock, trading_chart_type: CandleEnum, following_chart_type: CandleEnum):
+def _fetch_raw_stock_candle(stock: Stock, chart_type: CandleEnum, raw_cache: dict = None):
+    """Tải nến thô cho 1 cổ phiếu theo thứ tự: per-cycle raw_cache -> _StockRawCandleCache (W1/D1) -> VNDirect API."""
+    if chart_type is None:
+        return None
+    chart_val = chart_type.value if hasattr(chart_type, 'value') else str(chart_type)
+    if str(chart_val).upper() == 'OFF':
+        return None
+
+    if raw_cache is not None and chart_val in raw_cache:
+        cached = raw_cache[chart_val]
+        return cached.copy() if cached is not None else None
+
+    df = _StockRawCandleCache.get(stock.symbol, chart_val)
+    if df is None:
+        df = DownloadService.download_data_single(
+            stock=stock,
+            chart_type=chart_type,
+            download_status=DownloadStatusEnum.NEW.value,
+        )
+        if df is not None and not df.empty:
+            _StockRawCandleCache.set(stock.symbol, chart_val, df)
+
+    if raw_cache is not None:
+        raw_cache[chart_val] = df.copy() if df is not None else None
+    return df
+
+
+def download_data_stock_only(
+    stock: Stock,
+    trading_chart_type: CandleEnum,
+    following_chart_type: CandleEnum,
+    match_price_override=None,
+    raw_cache: dict = None,
+):
     """
     Chỉ tải dữ liệu cho Stock cụ thể, không tải VNINDEX.
+    Hỗ trợ tái sử dụng `match_price_override` (từ VPS bulk) và `raw_cache` (tránh tải trùng khung nến).
     """
     try:
-        stock_data_following = DownloadService.download_data_single(
-            stock=stock, chart_type=following_chart_type, download_status=DownloadStatusEnum.NEW.value)
-        stock_data_trading = DownloadService.download_data_single(
-            stock=stock, chart_type=trading_chart_type, download_status=DownloadStatusEnum.NEW.value)
-        
-        # Patch realtime data for Stock (luôn chạy để chuẩn hóa/lọc nến giả kể cả khi chưa có matchPrice)
-        match_price = None
-        try:
-            stock_info = DownloadService.get_stock_info(stock.symbol, None)
-            if isinstance(stock_info, dict):
-                match_price = stock_info.get('matchPrice')
-        except Exception as e:
-            print(f"Error getting Stock realtime info: {e}")
+        local_raw = raw_cache if raw_cache is not None else {}
+        stock_data_following = _fetch_raw_stock_candle(stock, following_chart_type, local_raw)
+        stock_data_trading = _fetch_raw_stock_candle(stock, trading_chart_type, local_raw)
 
-        patch_realtime_data(stock_data_following, match_price, following_chart_type)
-        patch_realtime_data(stock_data_trading, match_price, trading_chart_type)
+        # Ưu tiên giá khớp realtime đã tải hàng loạt từ VPS (tránh gọi lẻ get_stock_info 180-270 lần/phút)
+        match_price = match_price_override
+        if match_price is None:
+            try:
+                stock_info = DownloadService.get_stock_info(stock.symbol, None)
+                if isinstance(stock_info, dict):
+                    match_price = stock_info.get('matchPrice')
+            except Exception as e:
+                print(f"Error getting Stock realtime info: {e}")
 
-        adding_idicator(stock_data_following, chart_type=following_chart_type)
-        adding_idicator(stock_data_trading, chart_type=trading_chart_type)
-        
+        if stock_data_following is not None and not stock_data_following.empty:
+            patch_realtime_data(stock_data_following, match_price, following_chart_type)
+            adding_idicator(stock_data_following, chart_type=following_chart_type)
+
+        if stock_data_trading is not None and not stock_data_trading.empty:
+            patch_realtime_data(stock_data_trading, match_price, trading_chart_type)
+            adding_idicator(stock_data_trading, chart_type=trading_chart_type)
+
         return stock_data_trading, stock_data_following
     except Exception as e:
         print(f"Error in download_data_stock_only for {stock.symbol}: {e}")
@@ -282,16 +382,85 @@ def patch_realtime_data(df, match_price, chart_type, now_override=None):
     except Exception as e:
         print(f"Error in patch_realtime_data: {e}")
 
-def download_data(stock: Stock, vnindex_stock: Stock, trading_chart_type: CandleEnum, following_chart_type: CandleEnum):
+def download_data(
+    stock: Stock,
+    vnindex_stock: Stock,
+    trading_chart_type: CandleEnum,
+    following_chart_type: CandleEnum,
+    match_price_override=None,
+    raw_cache: dict = None,
+):
     """
-    Hàm wrapper giữ nguyên interface cũ nhưng sử dụng VNIndexManager để tối ưu.
+    Hàm wrapper giữ nguyên interface cũ nhưng sử dụng VNIndexManager + raw_cache + match_price_override để tối ưu.
     """
     vnindex_data_following = VNIndexManager.get_data(vnindex_stock, following_chart_type)
     vnindex_data_trading = VNIndexManager.get_data(vnindex_stock, trading_chart_type)
 
-    stock_data_trading, stock_data_following = download_data_stock_only(stock, trading_chart_type, following_chart_type)
+    stock_data_trading, stock_data_following = download_data_stock_only(
+        stock,
+        trading_chart_type,
+        following_chart_type,
+        match_price_override=match_price_override,
+        raw_cache=raw_cache,
+    )
 
     return vnindex_data_trading, vnindex_data_following, stock_data_trading, stock_data_following
+
+
+def download_market_snapshot_bulk(symbols: list, batch_size: int = 50, timeout: float = 4.0) -> dict:
+    """Tải hàng loạt giá khớp + khối lượng nước ngoài + giá trần/sàn từ VPS cho nhiều mã trong 1-2 HTTP request.
+
+    Trả về dict: {
+        'VNM': {
+            'matchPrice': 52.3,  # None nếu chưa có giá khớp (> 0)
+            'buyForeignQtty': '84030',
+            'sellForeignQtty': '74130',
+            'ceil_price': 55.4,
+            'floor_price': 48.2,
+        }, ...
+    }
+    """
+    if not symbols:
+        return {}
+    clean_symbols = list(dict.fromkeys(str(s).strip().upper() for s in symbols if s))
+    if not clean_symbols:
+        return {}
+
+    headers = {
+        'content-type': 'application/x-www-form-urlencoded',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+    }
+    result = {}
+    for i in range(0, len(clean_symbols), batch_size):
+        batch = clean_symbols[i:i + batch_size]
+        url = f"https://bgapidatafeed.vps.com.vn/getliststockdata/{','.join(batch)}"
+        try:
+            resp = _VPS_SESSION.get(url, headers=headers, timeout=timeout)
+            resp.raise_for_status()
+            items = resp.json()
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                sym = str(item.get('sym') or '').strip().upper()
+                if not sym:
+                    continue
+                raw_last = item.get('lastPrice')
+                try:
+                    last_p = float(raw_last) if raw_last is not None else 0.0
+                except (TypeError, ValueError):
+                    last_p = 0.0
+                result[sym] = {
+                    'matchPrice': last_p if last_p > 0 else None,
+                    'buyForeignQtty': item.get('fBVol'),
+                    'sellForeignQtty': item.get('fSVolume'),
+                    'ceil_price': item.get('c'),
+                    'floor_price': item.get('f'),
+                }
+        except Exception as e:
+            print(f"Warning: download_market_snapshot_bulk batch {i // batch_size + 1} lỗi: {e}")
+    return result
 
 def download_sales_volume(symbol: str, max_retries: int = 3, timeout_per_request: int = 3):
     """
@@ -326,7 +495,7 @@ def download_sales_volume(symbol: str, max_retries: int = 3, timeout_per_request
             if current_timeout <= 0:
                 return None
                 
-            response = requests.get(url, headers=HEADERS, timeout=current_timeout)
+            response = _VPS_SESSION.get(url, headers=HEADERS, timeout=current_timeout)
             response.raise_for_status()
             data_sales_volume = response.json()
             

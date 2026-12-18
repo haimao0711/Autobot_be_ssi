@@ -1195,33 +1195,35 @@ def handle_stock_balance_service(user_account, trade_account, symbol, url, sessi
     }
 
     symbol_upper = str(symbol or "").strip().upper()
-    matched_metrics = []
+    grouped_metrics = {}
     for p in positions:
         p_symbol = str(_first(p, "symbol", "instrumentID", "stock_name", "shareCode", default="")).strip().upper()
-        if p_symbol == symbol_upper:
-            m = metrics[id(p)]
-            if m["quantity"] > 0 or m["sellable"] > 0:
-                matched_metrics.append(m)
+        if not p_symbol:
+            continue
+        m = metrics[id(p)]
+        if m["quantity"] > 0 or m["sellable"] > 0:
+            grouped_metrics.setdefault(p_symbol, []).append(m)
 
-    if matched_metrics:
-        agg_qty = sum(m["quantity"] for m in matched_metrics)
-        agg_sellable = sum(m["sellable"] for m in matched_metrics)
-        agg_mv = sum(m["market_value"] for m in matched_metrics)
-        agg_gl = sum(m["gain_loss"] for m in matched_metrics)
-        agg_t1 = sum(m.get("t1_buy_vol", 0) for m in matched_metrics)
-        agg_t2 = sum(m.get("t2_buy_vol", 0) for m in matched_metrics)
-        weighted_cost = sum(m["avg_price"] * m["quantity"] for m in matched_metrics if m["avg_price"] > 0 and m["quantity"] > 0)
-        weighted_qty = sum(m["quantity"] for m in matched_metrics if m["avg_price"] > 0 and m["quantity"] > 0)
-        agg_avg = (weighted_cost / weighted_qty) if weighted_qty > 0 else matched_metrics[0]["avg_price"]
-        if len(matched_metrics) == 1:
-            agg_pct = matched_metrics[0]["gain_loss_pct"]
+    positions_map = {}
+    for p_sym, m_list in grouped_metrics.items():
+        agg_qty = sum(m["quantity"] for m in m_list)
+        agg_sellable = sum(m["sellable"] for m in m_list)
+        agg_mv = sum(m["market_value"] for m in m_list)
+        agg_gl = sum(m["gain_loss"] for m in m_list)
+        agg_t1 = sum(m.get("t1_buy_vol", 0) for m in m_list)
+        agg_t2 = sum(m.get("t2_buy_vol", 0) for m in m_list)
+        weighted_cost = sum(m["avg_price"] * m["quantity"] for m in m_list if m["avg_price"] > 0 and m["quantity"] > 0)
+        weighted_qty = sum(m["quantity"] for m in m_list if m["avg_price"] > 0 and m["quantity"] > 0)
+        agg_avg = (weighted_cost / weighted_qty) if weighted_qty > 0 else m_list[0]["avg_price"]
+        if len(m_list) == 1:
+            agg_pct = m_list[0]["gain_loss_pct"]
         elif weighted_cost > 0:
             agg_pct = (agg_gl / weighted_cost) * 100
         else:
-            agg_pct = matched_metrics[0]["gain_loss_pct"]
+            agg_pct = m_list[0]["gain_loss_pct"]
 
-        stock_balance = {
-            "symbol": symbol,
+        positions_map[p_sym] = {
+            "symbol": p_sym,
             "account": trade_account,
             "avg_price": _from_vnd(agg_avg),
             "ceil_price": UNKNOWN_CEIL_PRICE,
@@ -1234,22 +1236,23 @@ def handle_stock_balance_service(user_account, trade_account, symbol, url, sessi
             "t1_buy_vol": agg_t1,
             "t2_buy_vol": agg_t2,
         }
+
+    if symbol_upper and symbol_upper in positions_map:
+        stock_balance = dict(positions_map[symbol_upper])
+        stock_balance["symbol"] = symbol
         logger.info(
             f"[SSI STOCK BALANCE] {symbol} (TK {trade_account}): actual_vol={stock_balance['actual_vol']}, "
             f"available_vol={stock_balance['available_vol']}, t1BuyQuantity={stock_balance['t1_buy_vol']}, "
             f"t2BuyQuantity={stock_balance['t2_buy_vol']}"
         )
 
-    existing_symbols = list(dict.fromkeys(
-        str(_first(p, "symbol", "instrumentID", "stock_name", "shareCode")).strip().upper()
-        for p in existing
-        if _first(p, "symbol", "instrumentID", "stock_name", "shareCode")
-    ))
+    existing_symbols = list(positions_map.keys())
     return {
         "number_stock_existing": len(existing_symbols),
         "stock_balance": stock_balance,
         "symbols_existing": existing_symbols,
         "percent_buy_trade": percent_buy_trade,
+        "positions_map": positions_map,
     }
 
 

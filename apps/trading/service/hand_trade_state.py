@@ -191,6 +191,67 @@ def has_active_take_profit_session(user_id, symbol: str) -> bool:
     return bool(_read_key(_take_profit_key(user_id, symbol)))
 
 
+SCAN_LOCK_DEFAULT_TTL = 55  # Tự động hết hạn sau 55s để không bao giờ bị kẹt vĩnh viễn nếu worker crash
+
+
+def _scan_lock_key(user_id) -> str:
+    return f"trading:scan_lock:{user_id}"
+
+
+def acquire_trading_scan_lock(user_id, ttl_seconds: int = SCAN_LOCK_DEFAULT_TTL):
+    """Chiếm khóa chống chồng chéo lượt quét cho `user_id` (atomic NX trên Redis, fallback memory).
+
+    - Trả về `token` (str) nếu chiếm khóa thành công -> được phép bắt đầu lượt quét mới.
+    - Trả về `None` nếu lượt quét trước của user này vẫn chưa xong -> bỏ qua lượt mới để tránh chạy đè.
+    """
+    global _redis_unavailable_until
+    key = _scan_lock_key(user_id)
+    token = f"{int(time.time() * 1000)}:{uuid.uuid4().hex[:8]}"
+
+    r = _get_redis()
+    if r is not None:
+        try:
+            ok = r.set(key, token, nx=True, ex=ttl_seconds)
+            return token if ok else None
+        except Exception:
+            _redis_unavailable_until = time.time() + 30.0
+
+    now = time.time()
+    with _local_lock:
+        entry = _local_sessions.get(key)
+        if entry and entry[0] > now:
+            return None
+        _local_sessions[key] = (now + ttl_seconds, token)
+        return token
+
+
+def is_trading_scan_locked(user_id) -> bool:
+    """Kiểm tra nhanh xem user có đang chạy pha quét cổ phiếu chưa kết thúc hay không."""
+    return bool(_read_key(_scan_lock_key(user_id)))
+
+
+def release_trading_scan_lock(user_id, token: str) -> None:
+    """Nhả khóa lượt quét đúng token (chỉ xóa nếu khóa vẫn thuộc về lượt chạy này)."""
+    global _redis_unavailable_until
+    if not token:
+        return
+    key = _scan_lock_key(user_id)
+
+    r = _get_redis()
+    if r is not None:
+        try:
+            current = r.get(key)
+            if current == token:
+                r.delete(key)
+        except Exception:
+            _redis_unavailable_until = time.time() + 30.0
+
+    with _local_lock:
+        entry = _local_sessions.get(key)
+        if entry and entry[1] == token:
+            _local_sessions.pop(key, None)
+
+
 def should_cleanup_hand_trade_session(user_id, symbol: str, side: str, expected_token: str) -> bool:
     """Kiểm tra trong block `finally`: chỉ được reset DB (`is_buy_hand`/`is_trading`) nếu chưa có phiên mới ghi đè.
 

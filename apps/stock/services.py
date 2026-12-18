@@ -17,8 +17,20 @@ from datetime import datetime
 import pytz
 import concurrent.futures
 import requests
+from requests.adapters import HTTPAdapter
 import pandas as pd
 import time
+
+
+def _build_pooled_session(pool_size: int = 40) -> requests.Session:
+    s = requests.Session()
+    adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
+    return s
+
+
+_HTTP_SESSION = _build_pooled_session(40)
 
 
 class DownloadService:
@@ -183,7 +195,7 @@ class DownloadService:
                 if current_timeout <= 0:
                     return pd.DataFrame()
                     
-                res = requests.get(API_VNDIRECT, params=params, headers=HEADERS, timeout=current_timeout)
+                res = _HTTP_SESSION.get(API_VNDIRECT, params=params, headers=HEADERS, timeout=current_timeout)
 
                 if res.status_code == 200:
                     try:
@@ -418,7 +430,7 @@ class DownloadService:
                     if current_timeout <= 0:
                         return pd.DataFrame()
                         
-                    res = requests.get(API_VNDIRECT, params=params, headers=HEADERS, timeout=current_timeout)
+                    res = _HTTP_SESSION.get(API_VNDIRECT, params=params, headers=HEADERS, timeout=current_timeout)
 
                     if res.status_code == 200:
                         try:
@@ -462,13 +474,18 @@ class DownloadService:
                                     continue
                                 return pd.DataFrame()
 
-                            renamed_data = [{key_mapping.get(key, key): value[i] for key, value in json_data.items(
-                            )} for i in range(len(json_data['t']))]
+                            n_rows = len(json_data['t'])
+                            if n_rows == 0:
+                                return pd.DataFrame()
 
-                            for item in renamed_data:
-                                item['id'] = stock.id
-
-                            return pd.DataFrame(renamed_data)
+                            df_cols = {
+                                key_mapping.get(key, key): value
+                                for key, value in json_data.items()
+                                if isinstance(value, list) and len(value) == n_rows
+                            }
+                            df_out = pd.DataFrame(df_cols)
+                            df_out['id'] = stock.id
+                            return df_out
 
                         except json.JSONDecodeError as e:
                             if attempt < max_retries - 1:
@@ -512,7 +529,7 @@ class DownloadService:
         params = {"q": f"code:{stock_code}"}
 
         try:
-            response = requests.get(api_url, headers=headers, params=params)
+            response = _HTTP_SESSION.get(api_url, headers=headers, params=params, timeout=3)
             if response.status_code != 200:
                 print(f"API trả về lỗi với mã trạng thái: {response.status_code}")
                 print("Header phản hồi:", response.headers)

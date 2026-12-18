@@ -17,16 +17,18 @@ from apps.stock.models import StockM1, StockD1, StockM5, StockM15, StockH1
 
 from apps.trading.enum.enums import ChartType
 from apps.trading.service.constants import VALID_TIME_REQUEST_BUY, VALID_TIME_REQUEST_SELL
-from apps.trading.service.download import download_data, download_sales_volume
+from apps.trading.service.download import download_data, download_sales_volume, download_market_snapshot_bulk
 from apps.trading.service.helper import (render_message, round_to_nearest_hundred, should_sell_take_profit, should_take_profit_bolinger, is_valid_time_to_buy, is_valid_time_to_sell,
                                          send_telegram_message, send_telegram_message_batch, should_buy, should_buy_following, should_buy_trading, should_sell, should_sell_trading)
 from apps.trading.service.utils import round_up_to_unit, round_to_unit, revert_status_request_trade, get_percent_in_de, calculate_ladder_prices
 from apps.trading.service.hand_trade_state import (
+    acquire_trading_scan_lock,
     attach_hand_trade_session,
     clear_take_profit_session,
     has_active_hand_trade_session,
     has_active_take_profit_session,
     is_hand_trade_session_active,
+    release_trading_scan_lock,
     should_cleanup_hand_trade_session,
     start_take_profit_session,
 )
@@ -2557,13 +2559,35 @@ def _is_manual_trade_active(user: User, symbol: str) -> bool:
     return False
 
 
-def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account: Account, percent_buy_trade: float, buy_following_key: str = None):
+def process_trading(
+    prepared: dict,
+    user: User,
+    vnindex_stock: any,
+    vps_account: Account,
+    percent_buy_trade: float,
+    buy_following_key: str = None,
+    account_snapshot: dict = None,
+    market_snapshot: dict = None,
+    on_scan_complete=None,
+):
     # Khởi tạo stock_id = None và lock_acquired = False để tránh lỗi trong finally
     stock_id = None
     lock_acquired = False
     take_profit_session_token = None
+    scan_completed = False
     symbol = ''
     current_thread_name = threading.current_thread().name
+
+    def _mark_scan_done():
+        nonlocal scan_completed
+        if not scan_completed:
+            scan_completed = True
+            if on_scan_complete:
+                try:
+                    on_scan_complete()
+                except Exception:
+                    pass
+
     try:        
         # Các giá trị mặc định
         timezone = pytz.timezone('Asia/Ho_Chi_Minh')
@@ -2612,25 +2636,54 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
             logger.info(f"[{symbol}] Đang có yêu cầu mua/bán tay hoặc đang chạy chốt lãi -> bỏ qua luồng auto process_trading.")
             return
 
-        # 1. Lấy giá trị thị trường từ session
-        _, session_result = validate_session(user_name, account, request_url, session, asp_net_session)
-        current_total_market_value = session_result.get("total_market_value", 0)
+        # 1-2. Dùng chung snapshot số dư/danh mục SSI đã tải 1 lần ở đầu trading() để tránh gọi 540 HTTP SSI/phút
+        # (Khi mã thực sự đạt tín hiệu BUY_SUCCESS hoặc SELL_SUCCESS sẽ gọi lại SSI live ngay trước khi đặt lệnh)
+        used_account_snapshot = isinstance(account_snapshot, dict)
+        symbol_upper = str(symbol or "").strip().upper()
+        if used_account_snapshot:
+            current_total_market_value = account_snapshot.get("total_market_value", 0)
+            cash_available = account_snapshot.get("cash_available", 0)
+            symbols_existing = account_snapshot.get("symbols_existing", [])
+            positions_map = account_snapshot.get("positions_map", {})
+            sb_item = positions_map.get(symbol_upper) or {
+                "available_vol": 0,
+                "actual_vol": 0,
+                "percentage_loss": 0,
+                "ceil_price": 10 ** 9,
+                "floor_price": 0,
+            }
+            res_stock_balance = {
+                "number_stock_existing": account_snapshot.get("number_stock_existing", len(symbols_existing)),
+                "stock_balance": sb_item,
+                "symbols_existing": symbols_existing,
+                "percent_buy_trade": account_snapshot.get("percent_buy_trade", percent_buy_trade),
+            }
+            volume_stock_balance = sb_item.get("actual_vol", 0)
+            volume_balance_trade = sb_item.get("available_vol", 0)
+            ceil_price = sb_item.get("ceil_price", 10 ** 9)
+            floor_price = sb_item.get("floor_price", 0)
+        else:
+            _, session_result = validate_session(user_name, account, request_url, session, asp_net_session)
+            current_total_market_value = session_result.get("total_market_value", 0)
 
-        # 2. Get stock balance 
-        res_stock_balance = handle_stock_balance_service(user_name, account, symbol, request_url, session, asp_net_session, 'B')
-        if not res_stock_balance:
-            logger.error(f"[{symbol}] Không lấy được số dư cổ phiếu ở đầu process_trading.")
-            # Có thể do session vừa mới hết hạn ngay sau khi validate
-            return
-            
-        volume_stock_balance = res_stock_balance.get('stock_balance', {}).get('actual_vol', 0)
-        volume_balance_trade = res_stock_balance.get('stock_balance', {}).get('available_vol', 0)
-        ceil_price = res_stock_balance.get('stock_balance', {}).get('ceil_price', 0)
-        floor_price = res_stock_balance.get('stock_balance', {}).get('floor_price', 0)
-        symbols_existing = res_stock_balance.get('symbols_existing', [])
-        
-        cash_balance = handle_cash_balance_service(user_name, account, request_url, session, '')
-        cash_available = cash_balance.get('cash_available', 0) if cash_balance else 0
+            res_stock_balance = handle_stock_balance_service(user_name, account, symbol, request_url, session, asp_net_session, 'B')
+            if not res_stock_balance:
+                logger.error(f"[{symbol}] Không lấy được số dư cổ phiếu ở đầu process_trading.")
+                return
+
+            volume_stock_balance = res_stock_balance.get('stock_balance', {}).get('actual_vol', 0)
+            volume_balance_trade = res_stock_balance.get('stock_balance', {}).get('available_vol', 0)
+            ceil_price = res_stock_balance.get('stock_balance', {}).get('ceil_price', 0)
+            floor_price = res_stock_balance.get('stock_balance', {}).get('floor_price', 0)
+            symbols_existing = res_stock_balance.get('symbols_existing', [])
+
+            cash_balance = handle_cash_balance_service(user_name, account, request_url, session, '')
+            cash_available = cash_balance.get('cash_available', 0) if cash_balance else 0
+
+        # Snapshot thị trường (matchPrice + nước ngoài + trần/sàn) đã tải hàng loạt từ VPS
+        market_item = market_snapshot.get(symbol_upper) if isinstance(market_snapshot, dict) else None
+        bulk_match_price = market_item.get('matchPrice') if isinstance(market_item, dict) else None
+        stock_raw_cache = {}
 
 
         # === EARLY LOCKING ===
@@ -2651,12 +2704,14 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
         is_time_valid_to_buy = is_valid_time_to_buy(following_config)
         is_send_order_buy = False
         if not is_block_buy_stock and is_time_valid_to_buy:
-            # Tải dữ liệu lần 1
+            # Tải dữ liệu lần 1 (tái sử dụng matchPrice từ VPS bulk & raw_cache của mã)
             vnindex_data_trading, vnindex_data_following, stock_data_trading, stock_data_following = download_data(
                 stock=stock, 
                 vnindex_stock=vnindex_stock, 
                 trading_chart_type=trading_chart_type, 
-                following_chart_type=following_chart_type
+                following_chart_type=following_chart_type,
+                match_price_override=bulk_match_price,
+                raw_cache=stock_raw_cache,
             )
              # Tải dữ liệu lần 2 (Conditional)
             vnindex_data_trading_second, vnindex_data_following_second, stock_data_trading_second, stock_data_following_second = None, None, None, None
@@ -2665,9 +2720,11 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                     stock=stock, 
                     vnindex_stock=vnindex_stock, 
                     trading_chart_type=trading_chart_type_second, 
-                    following_chart_type=following_chart_type_second
+                    following_chart_type=following_chart_type_second,
+                    match_price_override=bulk_match_price,
+                    raw_cache=stock_raw_cache,
                 )
-            sales_data = download_sales_volume(symbol=symbol)
+            sales_data = market_item if isinstance(market_item, dict) else download_sales_volume(symbol=symbol)
             if sales_data is None:
                 logger.info(f'❌ Download sales_data cho {symbol} không thành công sau 3 lần thử!')
                 message_download = f'⚠️ Download sales_data to buy symbol {symbol} failed after 3 attempts. Skipping!'
@@ -2786,6 +2843,8 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                 if _is_manual_trade_active(user, symbol):
                     logger.info(f"[{symbol}] Đang có yêu cầu mua/bán tay -> hủy đặt lệnh mua auto để nhường luồng tay.")
                     return
+                # Mã chuyển từ pha quét sang pha đặt/theo dõi lệnh mua -> báo xong pha quét để không giữ scan_lock của phút sau
+                _mark_scan_done()
                 logger.info(f'bắt đầu hàm đặt lệnh buy {symbol} (Đã có lock từ đầu)')                
                 round_start_time_str = datetime.now(timezone).strftime("%H:%M:%S")
                 
@@ -3342,12 +3401,14 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
             is_take_profit = False 
             percent_take_profit = percent_take_profit_sell_second  
             messages_take_profit = 'Không chốt lãi' 
-            # Tải dữ liệu
+            # Tải dữ liệu (tái sử dụng matchPrice từ VPS bulk & raw_cache đã tải trong lượt)
             vnindex_data_trading, vnindex_data_following, stock_data_trading, stock_data_following = download_data(
                 stock=stock, 
                 vnindex_stock=vnindex_stock, 
                 trading_chart_type=trading_chart_type_sell, 
                 following_chart_type=following_chart_type_sell,
+                match_price_override=bulk_match_price,
+                raw_cache=stock_raw_cache,
             )
             # Tải dữ liệu lần 2 (Conditional sell)
             vnindex_data_trading_second, vnindex_data_following_second, stock_data_trading_second, stock_data_following_second = None, None, None, None
@@ -3356,16 +3417,18 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                     stock=stock, 
                     vnindex_stock=vnindex_stock, 
                     trading_chart_type=trading_chart_type_sell_second, 
-                    following_chart_type=following_chart_type_sell_second
+                    following_chart_type=following_chart_type_sell_second,
+                    match_price_override=bulk_match_price,
+                    raw_cache=stock_raw_cache,
                 )
-            if stock_data_trading is None or stock_data_trading_second is None or stock_data_trading.empty or stock_data_trading_second.empty:
+            if stock_data_trading is None or stock_data_trading.empty or stock_data_following is None or stock_data_following.empty:
                 logger.info('Download data không thành công hoặc dữ liệu rỗng, bỏ qua!')
                 message_download_sell = f'Download data symbol {symbol } to sell không thành công hoặc dữ liệu rỗng. Bỏ qua lượt trade này!'
                 send_message_telegram(user, MessageTypeEnum.OVERALL, message_download_sell)                 
                 return
 
             try:
-                sales_data = download_sales_volume(symbol=symbol)
+                sales_data = market_item if isinstance(market_item, dict) else download_sales_volume(symbol=symbol)
                 def safe_int(val):
                     try: return int(val) if val is not None else 0
                     except (ValueError, TypeError): return 0
@@ -3379,13 +3442,15 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
 
             stock_data_following.loc[stock_data_following.index[-3:], 'buy_foreign'] = value_buy_foreign
             stock_data_following.loc[stock_data_following.index[-3:], 'volume_trade'] = percent_buy_trade
-            stock_data_following_second.loc[stock_data_following_second.index[-3:], 'buy_foreign'] = value_buy_foreign
-            stock_data_following_second.loc[stock_data_following_second.index[-3:], 'volume_trade'] = percent_buy_trade
+            if stock_data_following_second is not None and not stock_data_following_second.empty:
+                stock_data_following_second.loc[stock_data_following_second.index[-3:], 'buy_foreign'] = value_buy_foreign
+                stock_data_following_second.loc[stock_data_following_second.index[-3:], 'volume_trade'] = percent_buy_trade
             
             stock_data_trading.loc[stock_data_trading.index[-3:], 'buy_foreign'] = value_buy_foreign
             stock_data_trading.loc[stock_data_trading.index[-3:], 'volume_trade'] = percent_buy_trade
-            stock_data_trading_second.loc[stock_data_trading_second.index[-3:], 'buy_foreign'] = value_buy_foreign
-            stock_data_trading_second.loc[stock_data_trading_second.index[-3:], 'volume_trade'] = percent_buy_trade
+            if stock_data_trading_second is not None and not stock_data_trading_second.empty:
+                stock_data_trading_second.loc[stock_data_trading_second.index[-3:], 'buy_foreign'] = value_buy_foreign
+                stock_data_trading_second.loc[stock_data_trading_second.index[-3:], 'volume_trade'] = percent_buy_trade
             price_current = stock_data_trading.iloc[-1].get('close', 0)
             upper_bolinger = stock_data_following.iloc[-1]['upper_bolinger']
             latest_stoch_rsi_following  = stock_data_following.iloc[-1]['stoch_rsi']
@@ -3444,6 +3509,8 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
             is_sell_following = False  
             if is_take_profit:
                 take_profit_session_token = start_take_profit_session(user.id, symbol)
+                # Mã chuyển sang vòng chờ chốt lãi dài hạn (tối đa 1h) -> báo xong pha quét để nhả scan_lock cho các mã khác
+                _mark_scan_done()
                 ConfigurationServices.update_is_trading_configuration(user, stock_id, True)
                 send_message_telegram(user, MessageTypeEnum.OVERALL, messages_take_profit)
                 send_message_telegram(user, MessageTypeEnum.ACT, messages_take_profit)
@@ -3595,6 +3662,8 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
             is_send_order_sell = False   
 
             if status_sell in [SignalTelegramEnum.SELL_SUCCESS, SignalTelegramEnum.TAKEPROFIT]:
+                # Mã chuyển sang pha đặt/theo dõi lệnh bán -> báo xong pha quét để nhả scan_lock cho các mã khác
+                _mark_scan_done()
                 # Chốt kiểm tra lại khung giờ bán ngay trước khi gửi lệnh đầu tiên lên sàn
                 if not is_valid_time_to_sell(following_config):
                     msg_time_sell = f"⚠️ Đã vượt khung giờ bán mã {symbol}, hủy đặt lệnh bán tự động!"
@@ -3602,6 +3671,23 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                     send_message_telegram(user, MessageTypeEnum.OVERALL, msg_time_sell)
                     send_message_telegram(user, MessageTypeEnum.ACT, msg_time_sell)
                     return
+
+                # Refresh số dư khả dụng trực tiếp từ SSI ngay trước khi đặt lệnh bán thực tế
+                if used_account_snapshot:
+                    live_sell_bal = handle_stock_balance_service(user_name, account, symbol, request_url, session, asp_net_session, 'S')
+                    if live_sell_bal and live_sell_bal.get('stock_balance'):
+                        live_sb = live_sell_bal['stock_balance']
+                        volume_stock_balance = live_sb.get('actual_vol', volume_stock_balance)
+                        volume_balance_trade = (live_sb.get('available_vol', volume_balance_trade) // 100) * 100
+                        ceil_price = live_sb.get('ceil_price', ceil_price)
+                        floor_price = live_sb.get('floor_price', floor_price)
+                        volume_balance_purchased = (volume_stock_balance // 100) * 100
+                        if status_sell == SignalTelegramEnum.TAKEPROFIT:
+                            volume_take_profit = min(int(volume_balance_purchased * percent_take_profit), int(volume_balance_trade))
+                            volume_take_profit = ((volume_take_profit + 99) // 100) * 100
+                        if volume_balance_trade < 100:
+                            logger.info(f"[{symbol}] Kiểm tra lại số dư live SSI trước khi bán: khả dụng < 100 ({volume_balance_trade}), hủy bán.")
+                            return
 
                 logger.info(f'bắt đầu đặt lệnh sell {symbol} (Đã có lock từ đầu)')                
                 timezone = pytz.timezone('Asia/Ho_Chi_Minh')
@@ -3938,6 +4024,7 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
     except Exception as e:
         logger.info(f"Error in {current_thread_name}: {str(e)}")
     finally:
+        _mark_scan_done()
         if take_profit_session_token and symbol:
             clear_take_profit_session(user.id, symbol, expected_token=take_profit_session_token)
         if stock_id and lock_acquired:
@@ -3963,8 +4050,18 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
         connection.close()
 
 
-def  trading_configurations(user: User, configurations: object, vps_account: Account, percent_buy_trade: float, buy_following_key: str = None) -> None:
+def trading_configurations(
+    user: User,
+    configurations: object,
+    vps_account: Account,
+    percent_buy_trade: float,
+    buy_following_key: str = None,
+    account_snapshot: dict = None,
+    market_snapshot: dict = None,
+    scan_lock_token: str = None,
+) -> None:
     logger.info('Job trading_configurations is running...')
+    scan_start_ts = time.time()
 
     # Lấy dữ liệu cần thiết
     vnindex_stock = StockService.get_stock_by_symbol('VNINDEX')
@@ -4023,134 +4120,192 @@ def  trading_configurations(user: User, configurations: object, vps_account: Acc
             "overview_config": overview_config,
         })
 
+    total_configs = len(prepared_configs)
+    if total_configs == 0:
+        if scan_lock_token:
+            release_trading_scan_lock(user.id, scan_lock_token)
+        return
+
+    # Bộ đếm tiến độ pha quét: tự nhả scan_lock ngay khi tất cả mã quét xong
+    # (kể cả khi 1 mã chuyển sang đặt lệnh 5 phút hoặc chờ chốt lãi 1 tiếng -> phút sau vẫn quét bình thường các mã khác!)
+    scan_counter_lock = threading.Lock()
+    remaining_scans = [total_configs]
+    scan_lock_released = [False]
+
+    def on_one_scan_complete():
+        with scan_counter_lock:
+            remaining_scans[0] -= 1
+            if remaining_scans[0] <= 0 and not scan_lock_released[0]:
+                scan_lock_released[0] = True
+                elapsed = time.time() - scan_start_ts
+                logger.info(f"⏱ Hoàn tất pha quét {total_configs} mã cho user {user.username} trong {elapsed:.2f}s")
+                if scan_lock_token:
+                    release_trading_scan_lock(user.id, scan_lock_token)
+
     # Hàm worker cho mỗi cấu hình
     def worker(prepared):
         close_old_connections()
         try:
             process_trading(
-                prepared, 
-                user, 
-                vnindex_stock, 
-                vps_account, 
+                prepared,
+                user,
+                vnindex_stock,
+                vps_account,
                 percent_buy_trade,
                 buy_following_key=buy_following_key,
+                account_snapshot=account_snapshot,
+                market_snapshot=market_snapshot,
+                on_scan_complete=on_one_scan_complete,
             )
         finally:
             # Đóng connections của thread hiện tại
             connection.close()
 
-    # Giới hạn 10 worker để tăng khả năng chịu tải hàng nghìn users mà không nghẽn RAM/DB.
-    # Độ ổn định dựa vào logic try/except đóng kết nối ở trên.
-    with ThreadPoolExecutor(max_workers=10) as executor:
-        futures = []
-        for config in prepared_configs:
-            try:
-                # Đưa sleep vào đây để các luồng thực sự được spawn cách nhau 0.1s
-                # Điều này giúp tản API request hiệu quả hơn rất nhiều thay vì gộp lại ngủ ở cùng một vạch xuất phát.
-                time.sleep(0.1) 
-                futures.append(executor.submit(worker, config))
-            except RuntimeError as e:
-                logger.info(f"Cannot submit new task: {e}")
-                break  # Dừng nếu executor đã shutdown
+    # Tăng max_workers lên 20 (đã loại bỏ 540 HTTP SSI & 180+ HTTP VPS lẻ nên rất nhẹ RAM/DB)
+    max_pool_workers = min(20, max(1, total_configs))
+    try:
+        with ThreadPoolExecutor(max_workers=max_pool_workers) as executor:
+            futures = []
+            for config in prepared_configs:
+                try:
+                    # Giảm giãn cách submit xuống 0.01s (~0.9s cho 90 mã thay vì 9s như trước)
+                    time.sleep(0.01)
+                    futures.append(executor.submit(worker, config))
+                except RuntimeError as e:
+                    logger.info(f"Cannot submit new task: {e}")
+                    on_one_scan_complete()
+                    break
 
-        # Chờ các task hoàn thành và xử lý ngoại lệ (nếu có)
-        for future in as_completed(futures):
-            try:
-                future.result()
-            except Exception as e:
-                logger.info(f"Error in thread: {e}")
+            # Chờ các task hoàn thành và xử lý ngoại lệ (nếu có)
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as e:
+                    logger.info(f"Error in thread: {e}")
+    finally:
+        if scan_lock_token and not scan_lock_released[0]:
+            scan_lock_released[0] = True
+            release_trading_scan_lock(user.id, scan_lock_token)
 
-    
+
 def trading(user: User, vps_account: Account, symbol: str) -> None:
     logger.info('Job trading is running...')
-    
-    # Cache cấu hình người dùng và thông tin cổ phiếu VNINDEX
-    user_configurations = ConfigurationServices.get_and_sort_user_configuration_by_level(user=user)
-    account_name = vps_account.name
-    account_num = vps_account.account_num
-    session_id = vps_account.vps_session_id
-    limit_number_stocks = vps_account.limit_number_stocks
-    limit_total_market_value = vps_account.limit_total_market_value
-    #Lấy ds symbol đang trading
-    request_url = api.TRADING_URL
-    def _is_config_active_or_hand(config):
-        trading_cfg = config.get("trading_config")
-        overview_cfg = config.get("overview_config")
-        stock_obj = config.get("stock")
-        stock_sym = stock_obj.name if stock_obj else ""
-        if trading_cfg and trading_cfg.is_trading is True:
-            return True
-        if overview_cfg and (overview_cfg.is_buy_hand or overview_cfg.is_sell_hand):
-            return True
-        if stock_sym and (has_active_hand_trade_session(user.id, stock_sym) or has_active_take_profit_session(user.id, stock_sym)):
-            return True
-        return False
 
-    configurations_is_trading = [
-        config for config in user_configurations
-        if _is_config_active_or_hand(config)
-    ]
-    list_symbol_is_trading = list(dict.fromkeys(
-        config["stock"].name
-        for config in configurations_is_trading
-        if config.get("stock")
-    ))
-    logger.info(f'List symbol_is_trading của user {user.username}: {list_symbol_is_trading}  ')
-    configurations_handle_trading = [
-        config for config in user_configurations
-        if (trading_config := config.get("trading_config"))
-        and not _is_config_active_or_hand(config)
-    ]
-    list_symbol_not_trading  = [
-        config["stock"].name
-        for config in configurations_handle_trading
-    ]
-    # logger.info('List symbol_not_trading: ', list_symbol_not_trading )
-
-    # 0. Kiểm tra Session trước khi lấy số dư
-    is_valid_session, session_result = validate_session(account_name, account_num, request_url, session_id, '')
-    if not is_valid_session:
-        logger.error(f"[{user.username}] Kiểm tra session SSI không thành công: {session_result}")
-        if isinstance(session_result, dict) and session_result.get("auth_error"):
-            send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ **Thông báo**: Session SSI đã hết hạn. Bot không thể kiểm tra số dư và thực hiện trading tự động. Vui lòng nhập OTP để tiếp tục.")
-            send_message_telegram(user, MessageTypeEnum.ACT, f"⚠️ **Thông báo**: Session SSI đã hết hạn. Bot không thể kiểm tra số dư và thực hiện trading tự động. Vui lòng nhập OTP để tiếp tục.")
-        else:
-            err_msg = session_result.get("error") if isinstance(session_result, dict) else "Timeout"
-            logger.warning(f"[{user.username}] Lấy số dư hoặc kết nối SSI tạm thời gián đoạn ({err_msg}). Bot sẽ tự thử lại ở chu kỳ tiếp theo.")
+    # Khóa chống chồng lượt quét theo user_id (TTL 55s, tự nhả ngay khi pha quét 90 mã xong trong ~10-20s)
+    scan_lock_token = acquire_trading_scan_lock(user.id, ttl_seconds=55)
+    if not scan_lock_token:
+        logger.warning(f"⚠️ [{user.username}] Lượt quét trước chưa hoàn tất, bỏ qua lượt chạy mới để tránh chồng chéo!")
         return
-        
-    current_total_market_value = session_result.get("total_market_value", 0)
 
-    # Get stock balance 
-    res_stock_balance = handle_stock_balance_service(account_name, account_num, '', request_url, session_id, '','' )    
-    number_stock_existing = res_stock_balance.get('number_stock_existing', 0) if res_stock_balance else 0
-    percent_buy_trade = res_stock_balance.get('percent_buy_trade', 0) if res_stock_balance else 0
-    symbols_existing = res_stock_balance.get('symbols_existing', []) if res_stock_balance else []
+    handed_off_to_configs = False
+    try:
+        # Cache cấu hình người dùng và thông tin cổ phiếu VNINDEX
+        user_configurations = ConfigurationServices.get_and_sort_user_configuration_by_level(user=user)
+        account_name = vps_account.name
+        account_num = vps_account.account_num
+        session_id = vps_account.vps_session_id
+        limit_number_stocks = vps_account.limit_number_stocks
+        limit_total_market_value = vps_account.limit_total_market_value
+        # Lấy ds symbol đang trading
+        request_url = api.TRADING_URL
 
-    if number_stock_existing >= limit_number_stocks:
+        def _is_config_active_or_hand(config):
+            trading_cfg = config.get("trading_config")
+            overview_cfg = config.get("overview_config")
+            stock_obj = config.get("stock")
+            stock_sym = stock_obj.name if stock_obj else ""
+            if trading_cfg and trading_cfg.is_trading is True:
+                return True
+            if overview_cfg and (overview_cfg.is_buy_hand or overview_cfg.is_sell_hand):
+                return True
+            if stock_sym and (has_active_hand_trade_session(user.id, stock_sym) or has_active_take_profit_session(user.id, stock_sym)):
+                return True
+            return False
+
+        configurations_is_trading = [
+            config for config in user_configurations
+            if _is_config_active_or_hand(config)
+        ]
+        list_symbol_is_trading = list(dict.fromkeys(
+            config["stock"].name
+            for config in configurations_is_trading
+            if config.get("stock")
+        ))
+        logger.info(f'List symbol_is_trading của user {user.username}: {list_symbol_is_trading}  ')
         configurations_handle_trading = [
-            config for config in configurations_handle_trading
-            if (stock := config.get("stock")) and stock.name in symbols_existing ]
-    list_symbols_process_trading  = [
-        config["stock"].name
-        for config in configurations_handle_trading
-    ]
-    list_buy_following_prev, current_buy_following_key = _rotate_buy_following_cycle(user.id)
-    logger.info(f'List list_symbols_process_trading của user {user.username} : {list_symbols_process_trading} ')
-    logger.info(f'List buy_following_only (phút trước) của user {user.username} : {list_buy_following_prev} ')
-    message_process_trading = (
-        f'⚡ *Danh sách các mã đang hoạt động:* {list_symbol_is_trading}\n'
-        f'👀 *Danh sách các mã đang theo dõi:* {list_symbols_process_trading}\n'
-        f'🎯 *Danh sách các mã đủ điều kiện mua (chart theo dõi):* {list_buy_following_prev}'
-    )
-    send_message_telegram(user, MessageTypeEnum.OVERALL, message_process_trading)
-    trading_configurations(
-        user,
-        configurations_handle_trading,
-        vps_account,
-        percent_buy_trade,
-        buy_following_key=current_buy_following_key,
-    )
+            config for config in user_configurations
+            if (trading_config := config.get("trading_config"))
+            and not _is_config_active_or_hand(config)
+        ]
+
+        # 0. Kiểm tra Session 1 lần duy nhất cho toàn bộ lượt chạy (lấy sẵn total_market_value & cash_available)
+        is_valid_session, session_result = validate_session(account_name, account_num, request_url, session_id, '')
+        if not is_valid_session:
+            logger.error(f"[{user.username}] Kiểm tra session SSI không thành công: {session_result}")
+            if isinstance(session_result, dict) and session_result.get("auth_error"):
+                send_message_telegram(user, MessageTypeEnum.OVERALL, f"⚠️ **Thông báo**: Session SSI đã hết hạn. Bot không thể kiểm tra số dư và thực hiện trading tự động. Vui lòng nhập OTP để tiếp tục.")
+                send_message_telegram(user, MessageTypeEnum.ACT, f"⚠️ **Thông báo**: Session SSI đã hết hạn. Bot không thể kiểm tra số dư và thực hiện trading tự động. Vui lòng nhập OTP để tiếp tục.")
+            else:
+                err_msg = session_result.get("error") if isinstance(session_result, dict) else "Timeout"
+                logger.warning(f"[{user.username}] Lấy số dư hoặc kết nối SSI tạm thời gián đoạn ({err_msg}). Bot sẽ tự thử lại ở chu kỳ tiếp theo.")
+            return
+
+        current_total_market_value = session_result.get("total_market_value", 0)
+        current_cash_available = session_result.get("cash_available", 0)
+
+        # Lấy danh mục cổ phiếu 1 lần duy nhất (kèm positions_map cho mọi mã đang giữ)
+        res_stock_balance = handle_stock_balance_service(account_name, account_num, '', request_url, session_id, '', '')
+        number_stock_existing = res_stock_balance.get('number_stock_existing', 0) if res_stock_balance else 0
+        percent_buy_trade = res_stock_balance.get('percent_buy_trade', 0) if res_stock_balance else 0
+        symbols_existing = res_stock_balance.get('symbols_existing', []) if res_stock_balance else []
+        positions_map = res_stock_balance.get('positions_map', {}) if res_stock_balance else {}
+
+        account_snapshot = {
+            "total_market_value": current_total_market_value,
+            "cash_available": current_cash_available,
+            "number_stock_existing": number_stock_existing,
+            "percent_buy_trade": percent_buy_trade,
+            "symbols_existing": symbols_existing,
+            "positions_map": positions_map,
+        }
+
+        if number_stock_existing >= limit_number_stocks:
+            configurations_handle_trading = [
+                config for config in configurations_handle_trading
+                if (stock := config.get("stock")) and stock.name in symbols_existing
+            ]
+        list_symbols_process_trading = [
+            config["stock"].name
+            for config in configurations_handle_trading
+        ]
+
+        # Tải hàng loạt giá khớp + khối lượng nước ngoài từ VPS trong 1-2 HTTP request cho toàn bộ các mã
+        market_snapshot = download_market_snapshot_bulk(list_symbols_process_trading)
+
+        list_buy_following_prev, current_buy_following_key = _rotate_buy_following_cycle(user.id)
+        logger.info(f'List list_symbols_process_trading của user {user.username} : {list_symbols_process_trading} ')
+        logger.info(f'List buy_following_only (phút trước) của user {user.username} : {list_buy_following_prev} ')
+        message_process_trading = (
+            f'⚡ *Danh sách các mã đang hoạt động:* {list_symbol_is_trading}\n'
+            f'👀 *Danh sách các mã đang theo dõi:* {list_symbols_process_trading}\n'
+            f'🎯 *Danh sách các mã đủ điều kiện mua (chart theo dõi):* {list_buy_following_prev}'
+        )
+        send_message_telegram(user, MessageTypeEnum.OVERALL, message_process_trading)
+
+        handed_off_to_configs = True
+        trading_configurations(
+            user,
+            configurations_handle_trading,
+            vps_account,
+            percent_buy_trade,
+            buy_following_key=current_buy_following_key,
+            account_snapshot=account_snapshot,
+            market_snapshot=market_snapshot,
+            scan_lock_token=scan_lock_token,
+        )
+    finally:
+        if not handed_off_to_configs:
+            release_trading_scan_lock(user.id, scan_lock_token)
 
 
 def trading_request(user: User, vps_account: Account, stock_id: str, symbol: str, request_buy: bool, request_sell: bool, volume_sell: str, is_use_chart_action: bool) -> bool:

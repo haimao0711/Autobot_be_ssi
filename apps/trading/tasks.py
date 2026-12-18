@@ -3,6 +3,7 @@ from celery.utils.log import get_task_logger
 from django.contrib.auth import get_user_model
 from apps.account.detail.services import AccountService
 from apps.trading.service.handlers import trading, cancel_all_orders, trading_request
+from apps.trading.service.hand_trade_state import is_trading_scan_locked
 from apps.configuration.details.overview.services import ConfigurationOverviewServices
 from apps import api
 import pytz
@@ -57,6 +58,9 @@ def user_trading_task(self, user_id):
             return
 
         if session_id != 'stop_trading':
+            if is_trading_scan_locked(user.id):
+                logger.warning(f"⚠️ [{user.username}] Pha quét lượt trước chưa hoàn tất, bỏ qua lượt mới để tránh chồng chéo.")
+                return
             notify_running(user)
             logger.info(f'📢📢📢Job trading của user {user.username} BẮT ĐẦU lượt chạy mới!')
             trading(user=user, vps_account=vps_account, symbol='All')
