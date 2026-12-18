@@ -23,9 +23,12 @@ from apps.trading.service.helper import (render_message, round_to_nearest_hundre
 from apps.trading.service.utils import round_up_to_unit, round_to_unit, revert_status_request_trade, get_percent_in_de, calculate_ladder_prices
 from apps.trading.service.hand_trade_state import (
     attach_hand_trade_session,
+    clear_take_profit_session,
     has_active_hand_trade_session,
+    has_active_take_profit_session,
     is_hand_trade_session_active,
     should_cleanup_hand_trade_session,
+    start_take_profit_session,
 )
 from apps.telegram.sender import send_message, send_message_telegram
 
@@ -2558,6 +2561,7 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
     # Khởi tạo stock_id = None và lock_acquired = False để tránh lỗi trong finally
     stock_id = None
     lock_acquired = False
+    take_profit_session_token = None
     symbol = ''
     current_thread_name = threading.current_thread().name
     try:        
@@ -2603,9 +2607,9 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
         is_block_sell_stock = overview_config.is_block_sell
         stock_id = trading_config.stock_id
 
-        # Không cho chạy luồng auto nếu mã đang có yêu cầu mua tay hoặc bán tay
-        if _is_manual_trade_active(user, symbol):
-            logger.info(f"[{symbol}] Đang có yêu cầu mua/bán tay -> bỏ qua luồng auto process_trading.")
+        # Không cho chạy luồng auto nếu mã đang có yêu cầu mua tay/bán tay hoặc đang chạy chart hành động chốt lãi
+        if _is_manual_trade_active(user, symbol) or has_active_take_profit_session(user.id, symbol):
+            logger.info(f"[{symbol}] Đang có yêu cầu mua/bán tay hoặc đang chạy chốt lãi -> bỏ qua luồng auto process_trading.")
             return
 
         # 1. Lấy giá trị thị trường từ session
@@ -3439,6 +3443,7 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
             is_sell, sell_reason = False, ''
             is_sell_following = False  
             if is_take_profit:
+                take_profit_session_token = start_take_profit_session(user.id, symbol)
                 ConfigurationServices.update_is_trading_configuration(user, stock_id, True)
                 send_message_telegram(user, MessageTypeEnum.OVERALL, messages_take_profit)
                 send_message_telegram(user, MessageTypeEnum.ACT, messages_take_profit)
@@ -3446,7 +3451,27 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                 end_time = start_time + timedelta(hours=1)
                 status_sell = SignalTelegramEnum.TAKE_PROFIT_FAILED
                 is_exceeded_sell_time = False
+                tp_stop_reason = None
                 while datetime.now() < end_time:
+                    # Kiểm tra nếu người dùng bật chặn bán hoặc kích hoạt mua/bán tay trong lúc đang chờ chốt lãi
+                    if _is_manual_trade_active(user, symbol):
+                        logger.info(f'Dừng theo dõi chốt lời theo chart cho {symbol} do phát sinh yêu cầu mua/bán tay.')
+                        tp_stop_reason = f'Đã dừng theo dõi chốt lời cho {symbol} do phát sinh yêu cầu mua/bán tay.'
+                        break
+                    try:
+                        close_old_connections()
+                        conf_tp = ConfigurationServices.get_user_configuration_by_stock_symbol(user=user, stock_symbol=symbol)
+                        if conf_tp:
+                            ov_tp = conf_tp.get("overview_config")
+                            if ov_tp is not None and ov_tp.is_block_sell:
+                                logger.info(f'Dừng theo dõi chốt lời theo chart cho {symbol} do đã bật chặn bán.')
+                                tp_stop_reason = f'Đã dừng theo dõi chốt lời cho {symbol} do đã bật chặn bán.'
+                                break
+                            if conf_tp.get("following_config"):
+                                following_config = conf_tp.get("following_config")
+                    except Exception as tp_cfg_e:
+                        logger.warning(f'Lỗi kiểm tra cấu hình chốt lời cho {symbol}: {tp_cfg_e}')
+
                     if not is_valid_time_to_sell(following_config):
                         logger.info(f'Dừng theo dõi chốt lời theo chart cho {symbol} do đã vượt khung giờ bán.')
                         is_exceeded_sell_time = True
@@ -3518,7 +3543,9 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
                     time.sleep(30)
                 
                 if not is_trading_take_profit:
-                    if is_exceeded_sell_time:
+                    if tp_stop_reason:
+                        message_timeout_take_profit = tp_stop_reason
+                    elif is_exceeded_sell_time:
                         message_timeout_take_profit = f'Đã vượt khung giờ bán cho {symbol}. Hủy theo dõi chốt lời đợt này.'
                     else:
                         message_timeout_take_profit = f'Đã hết thời gian chờ chốt lời (1 tiếng) cho {symbol}. Hủy theo dõi chốt lời đợt này.'
@@ -3911,6 +3938,8 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
     except Exception as e:
         logger.info(f"Error in {current_thread_name}: {str(e)}")
     finally:
+        if take_profit_session_token and symbol:
+            clear_take_profit_session(user.id, symbol, expected_token=take_profit_session_token)
         if stock_id and lock_acquired:
              # Chỉ reset is_trading=False khi CHÍNH luồng process_trading này đã chiếm lock thành công
              # (tuyệt đối không phá lock của process_buy_request / process_sell_request đang chạy song song!)
@@ -4053,7 +4082,7 @@ def trading(user: User, vps_account: Account, symbol: str) -> None:
             return True
         if overview_cfg and (overview_cfg.is_buy_hand or overview_cfg.is_sell_hand):
             return True
-        if stock_sym and has_active_hand_trade_session(user.id, stock_sym):
+        if stock_sym and (has_active_hand_trade_session(user.id, stock_sym) or has_active_take_profit_session(user.id, stock_sym)):
             return True
         return False
 

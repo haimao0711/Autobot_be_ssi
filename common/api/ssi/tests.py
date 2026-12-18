@@ -933,3 +933,16 @@ class HandTradeStateTest(TestCase):
         self.state.stop_hand_trade_session(1, "CEO", side="S")
         self.assertFalse(self.state.has_active_hand_trade_session(1, "CEO"))
         self.assertTrue(self.state.should_cleanup_hand_trade_session(1, "CEO", "S", expected_token=tok_sell))
+
+    def test_take_profit_active_session_lifecycle(self):
+        self.assertFalse(self.state.has_active_take_profit_session(1, "VNM"))
+        tok = self.state.start_take_profit_session(1, "vnm")
+        self.assertTrue(self.state.has_active_take_profit_session(1, "VNM"))
+
+        # Clear sai token không được xóa nhầm phiên đang chạy
+        self.state.clear_take_profit_session(1, "VNM", expected_token="wrong-token")
+        self.assertTrue(self.state.has_active_take_profit_session(1, "VNM"))
+
+        # Clear đúng token -> xóa sạch và trả về bình thường
+        self.state.clear_take_profit_session(1, "VNM", expected_token=tok)
+        self.assertFalse(self.state.has_active_take_profit_session(1, "VNM"))

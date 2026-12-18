@@ -156,6 +156,41 @@ def has_active_hand_trade_session(user_id, symbol: str) -> bool:
     return False
 
 
+TAKE_PROFIT_TTL_SECONDS = 2 * 3600  # 2 giờ (vòng chờ chốt lãi tối đa 1 giờ + thời gian rải/sửa lệnh)
+
+
+def _take_profit_key(user_id, symbol: str) -> str:
+    sym = str(symbol or "").strip().upper()
+    return f"trading:take_profit_active:{user_id}:{sym}"
+
+
+def start_take_profit_session(user_id, symbol: str) -> str:
+    """Đánh dấu mã đang chạy kiểm tra chart hành động chốt lãi để hiển thị trong danh sách đang hoạt động."""
+    token = f"{int(time.time() * 1000)}:{uuid.uuid4().hex[:8]}"
+    if symbol:
+        _write_key(_take_profit_key(user_id, symbol), token, ttl=TAKE_PROFIT_TTL_SECONDS)
+    return token
+
+
+def clear_take_profit_session(user_id, symbol: str, expected_token: str = None) -> None:
+    """Xóa cờ đang chạy chốt lãi khi tiến trình chốt lãi kết thúc."""
+    if not symbol:
+        return
+    key = _take_profit_key(user_id, symbol)
+    if expected_token is not None:
+        current = _read_key(key)
+        if current is not None and current != expected_token:
+            return
+    _delete_key(key)
+
+
+def has_active_take_profit_session(user_id, symbol: str) -> bool:
+    """Kiểm tra mã có đang chạy kiểm tra chart hành động chốt lãi không."""
+    if not symbol:
+        return False
+    return bool(_read_key(_take_profit_key(user_id, symbol)))
+
+
 def should_cleanup_hand_trade_session(user_id, symbol: str, side: str, expected_token: str) -> bool:
     """Kiểm tra trong block `finally`: chỉ được reset DB (`is_buy_hand`/`is_trading`) nếu chưa có phiên mới ghi đè.
 
