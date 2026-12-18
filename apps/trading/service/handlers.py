@@ -23,6 +23,7 @@ from apps.trading.service.helper import (render_message, round_to_nearest_hundre
 from apps.trading.service.utils import round_up_to_unit, round_to_unit, revert_status_request_trade, get_percent_in_de, calculate_ladder_prices
 from apps.trading.service.hand_trade_state import (
     attach_hand_trade_session,
+    has_active_hand_trade_session,
     is_hand_trade_session_active,
     should_cleanup_hand_trade_session,
 )
@@ -2538,9 +2539,27 @@ def _record_buy_following_symbol(cycle_key: str, symbol: str) -> None:
         _BUY_FOLLOWING_FALLBACK_BUCKETS[cycle_key] = (now_ts + _BUY_FOLLOWING_TTL_SECONDS, syms)
 
 
+def _is_manual_trade_active(user: User, symbol: str) -> bool:
+    """Kiểm tra mã đang có yêu cầu mua tay hoặc bán tay (qua Redis session hoặc cờ DB) hay không."""
+    if has_active_hand_trade_session(user.id, symbol):
+        return True
+    try:
+        close_old_connections()
+        conf = ConfigurationServices.get_user_configuration_by_stock_symbol(user=user, stock_symbol=symbol)
+        ov = conf.get("overview_config") if conf else None
+        if ov is not None and (ov.is_buy_hand or ov.is_sell_hand):
+            return True
+    except Exception as e:
+        logger.warning(f"[{symbol}] Lỗi kiểm tra trạng thái mua/bán tay trong process_trading: {e}")
+    return False
+
+
 def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account: Account, percent_buy_trade: float, buy_following_key: str = None):
-    # Khởi tạo stock_id = None để tránh lỗi nếu exception xảy ra trước khi khởi tạo
+    # Khởi tạo stock_id = None và lock_acquired = False để tránh lỗi trong finally
     stock_id = None
+    lock_acquired = False
+    symbol = ''
+    current_thread_name = threading.current_thread().name
     try:        
         # Các giá trị mặc định
         timezone = pytz.timezone('Asia/Ho_Chi_Minh')
@@ -2583,6 +2602,12 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
         is_block_buy_stock = overview_config.is_block_buy
         is_block_sell_stock = overview_config.is_block_sell
         stock_id = trading_config.stock_id
+
+        # Không cho chạy luồng auto nếu mã đang có yêu cầu mua tay hoặc bán tay
+        if _is_manual_trade_active(user, symbol):
+            logger.info(f"[{symbol}] Đang có yêu cầu mua/bán tay -> bỏ qua luồng auto process_trading.")
+            return
+
         # 1. Lấy giá trị thị trường từ session
         _, session_result = validate_session(user_name, account, request_url, session, asp_net_session)
         current_total_market_value = session_result.get("total_market_value", 0)
@@ -2609,7 +2634,13 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
         lock_status, lock_data = ConfigurationServices.update_is_trading_configuration(user, stock_id, True)
         if lock_status != SuccessType.UPDATED_SUCCESS:
             logger.warning(f"⚠️ Không thể chiếm quyền giao dịch (lock) cho {symbol}. Có thể tiến trình khác đang chạy hoặc đã bị khóa.")
-            # Không làm gì thêm, return để kết thúc task này
+            # Không làm gì thêm, return để kết thúc task này (lock_acquired=False nên finally không phá lock luồng khác)
+            return
+        lock_acquired = True
+
+        # Kiểm tra lại ngay sau khi chiếm lock: nếu vừa phát sinh mua/bán tay thì nhả lock ngay cho luồng tay
+        if _is_manual_trade_active(user, symbol):
+            logger.info(f"[{symbol}] Vừa phát sinh yêu cầu mua/bán tay -> nhả lock và bỏ qua luồng auto.")
             return
 
     #HANDLE BUY
@@ -2748,6 +2779,9 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
             #     send_telegram_message(user, MessageTypeEnum.OVERALL, status_signal=status_buy, **buy_attrs)
             is_send_order_buy = False   
             if status_buy == SignalTelegramEnum.BUY_SUCCESS:
+                if _is_manual_trade_active(user, symbol):
+                    logger.info(f"[{symbol}] Đang có yêu cầu mua/bán tay -> hủy đặt lệnh mua auto để nhường luồng tay.")
+                    return
                 logger.info(f'bắt đầu hàm đặt lệnh buy {symbol} (Đã có lock từ đầu)')                
                 round_start_time_str = datetime.now(timezone).strftime("%H:%M:%S")
                 
@@ -3275,6 +3309,9 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
 
 
     #HANDLE SELL
+        if _is_manual_trade_active(user, symbol):
+            logger.info(f"[{symbol}] Đang có yêu cầu mua/bán tay -> bỏ qua pha bán auto.")
+            return
         is_send_order_sell = False
         is_time_valid_to_sell  = is_valid_time_to_sell(following_config)
         if not is_block_sell_stock and is_time_valid_to_sell  and symbol in symbols_existing and volume_balance_trade > 0:
@@ -3874,8 +3911,9 @@ def process_trading(prepared: dict, user: User, vnindex_stock: any, vps_account:
     except Exception as e:
         logger.info(f"Error in {current_thread_name}: {str(e)}")
     finally:
-        if stock_id:
-             # Retry 3 lần nếu có lỗi khi reset trạng thái
+        if stock_id and lock_acquired:
+             # Chỉ reset is_trading=False khi CHÍNH luồng process_trading này đã chiếm lock thành công
+             # (tuyệt đối không phá lock của process_buy_request / process_sell_request đang chạy song song!)
              for retry_attempt in range(3):
                  try:
                     # Đóng kết nối cũ để đảm bảo có kết nối mới sạch sẽ cho việc reset trạng thái
@@ -4006,15 +4044,22 @@ def trading(user: User, vps_account: Account, symbol: str) -> None:
     limit_total_market_value = vps_account.limit_total_market_value
     #Lấy ds symbol đang trading
     request_url = api.TRADING_URL
+    def _is_config_active_or_hand(config):
+        trading_cfg = config.get("trading_config")
+        overview_cfg = config.get("overview_config")
+        stock_obj = config.get("stock")
+        stock_sym = stock_obj.name if stock_obj else ""
+        if trading_cfg and trading_cfg.is_trading is True:
+            return True
+        if overview_cfg and (overview_cfg.is_buy_hand or overview_cfg.is_sell_hand):
+            return True
+        if stock_sym and has_active_hand_trade_session(user.id, stock_sym):
+            return True
+        return False
+
     configurations_is_trading = [
         config for config in user_configurations
-        if (
-            ((trading_config := config.get("trading_config")) and trading_config.is_trading is True)
-            or (
-                (overview_config := config.get("overview_config"))
-                and (overview_config.is_buy_hand or overview_config.is_sell_hand)
-            )
-        )
+        if _is_config_active_or_hand(config)
     ]
     list_symbol_is_trading = list(dict.fromkeys(
         config["stock"].name
@@ -4024,12 +4069,8 @@ def trading(user: User, vps_account: Account, symbol: str) -> None:
     logger.info(f'List symbol_is_trading của user {user.username}: {list_symbol_is_trading}  ')
     configurations_handle_trading = [
         config for config in user_configurations
-        if (trading_config := config.get("trading_config")) 
-        and trading_config.is_trading is False
-        and not (
-            (overview_config := config.get("overview_config")) 
-            and (overview_config.is_buy_hand or overview_config.is_sell_hand)
-        )
+        if (trading_config := config.get("trading_config"))
+        and not _is_config_active_or_hand(config)
     ]
     list_symbol_not_trading  = [
         config["stock"].name

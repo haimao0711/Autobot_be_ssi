@@ -916,3 +916,20 @@ class HandTradeStateTest(TestCase):
         # Stop không truyền side -> dừng cả 2 chiều
         self.state.stop_hand_trade_session(1, "FPT", side=None)
         self.assertFalse(self.state.is_hand_trade_session_active(1, "FPT", "S", expected_token=ts))
+
+    def test_has_active_hand_trade_session_blocks_auto_until_finished(self):
+        self.assertFalse(self.state.has_active_hand_trade_session(1, "CEO"))
+
+        tok_buy = self.state.start_hand_trade_session(1, "CEO", "B")
+        self.assertTrue(self.state.has_active_hand_trade_session(1, "CEO"))
+
+        # Khi luồng mua tay kết thúc bình thường -> cleanup xóa key -> trả lại cho luồng auto
+        self.assertTrue(self.state.should_cleanup_hand_trade_session(1, "CEO", "B", expected_token=tok_buy))
+        self.assertFalse(self.state.has_active_hand_trade_session(1, "CEO"))
+
+        # Khi đang bán tay -> chặn auto, khi bấm Ngừng -> trả lại cho auto sau khi thoát
+        tok_sell = self.state.start_hand_trade_session(1, "CEO", "S")
+        self.assertTrue(self.state.has_active_hand_trade_session(1, "CEO"))
+        self.state.stop_hand_trade_session(1, "CEO", side="S")
+        self.assertFalse(self.state.has_active_hand_trade_session(1, "CEO"))
+        self.assertTrue(self.state.should_cleanup_hand_trade_session(1, "CEO", "S", expected_token=tok_sell))

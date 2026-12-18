@@ -145,6 +145,17 @@ def is_hand_trade_session_active(user_id, symbol: str, side: str, expected_token
     return True
 
 
+def has_active_hand_trade_session(user_id, symbol: str) -> bool:
+    """Kiểm tra nhanh xem mã `symbol` có đang chạy phiên mua tay (B) hoặc bán tay (S) nào không."""
+    if not symbol:
+        return False
+    for side in ("B", "S"):
+        val = _read_key(_session_key(user_id, symbol, side))
+        if val and val != STOPPED_SENTINEL:
+            return True
+    return False
+
+
 def should_cleanup_hand_trade_session(user_id, symbol: str, side: str, expected_token: str) -> bool:
     """Kiểm tra trong block `finally`: chỉ được reset DB (`is_buy_hand`/`is_trading`) nếu chưa có phiên mới ghi đè.
 
@@ -162,3 +173,4 @@ def should_cleanup_hand_trade_session(user_id, symbol: str, side: str, expected_
         return True
     # Đang có 1 phiên mới khác token -> KHÔNG được dọn đè lên phiên mới!
     return False
+
