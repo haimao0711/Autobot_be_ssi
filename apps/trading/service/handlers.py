@@ -4008,12 +4008,19 @@ def trading(user: User, vps_account: Account, symbol: str) -> None:
     request_url = api.TRADING_URL
     configurations_is_trading = [
         config for config in user_configurations
-        if (trading_config := config.get("trading_config")) and trading_config.is_trading is True
+        if (
+            ((trading_config := config.get("trading_config")) and trading_config.is_trading is True)
+            or (
+                (overview_config := config.get("overview_config"))
+                and (overview_config.is_buy_hand or overview_config.is_sell_hand)
+            )
+        )
     ]
-    list_symbol_is_trading  = [
+    list_symbol_is_trading = list(dict.fromkeys(
         config["stock"].name
         for config in configurations_is_trading
-    ]
+        if config.get("stock")
+    ))
     logger.info(f'List symbol_is_trading của user {user.username}: {list_symbol_is_trading}  ')
     configurations_handle_trading = [
         config for config in user_configurations
