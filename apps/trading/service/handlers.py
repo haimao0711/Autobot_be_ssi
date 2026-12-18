@@ -21,6 +21,11 @@ from apps.trading.service.download import download_data, download_sales_volume
 from apps.trading.service.helper import (render_message, round_to_nearest_hundred, should_sell_take_profit, should_take_profit_bolinger, is_valid_time_to_buy, is_valid_time_to_sell,
                                          send_telegram_message, send_telegram_message_batch, should_buy, should_buy_following, should_buy_trading, should_sell, should_sell_trading)
 from apps.trading.service.utils import round_up_to_unit, round_to_unit, revert_status_request_trade, get_percent_in_de, calculate_ladder_prices
+from apps.trading.service.hand_trade_state import (
+    attach_hand_trade_session,
+    is_hand_trade_session_active,
+    should_cleanup_hand_trade_session,
+)
 from apps.telegram.sender import send_message, send_message_telegram
 
 # from apps.balance.services import BalanceService
@@ -841,8 +846,33 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
     if is_time_valid_to_buy:
         # Gán is_update_success = False ở đây để finally dùng được
         is_update_success = False 
-        is_cancel_success = True 
+        is_cancel_success = True
+        stopped_by_user = False
+        buy_session_token = attach_hand_trade_session(
+            user.id, symbol, "B", db_flag_active=bool(getattr(overview_config, "is_buy_hand", True))
+        )
+
+        def _is_buy_stopped(check_db=True):
+            if not is_hand_trade_session_active(user.id, symbol, "B", expected_token=buy_session_token):
+                return True
+            if not check_db:
+                return False
+            try:
+                close_old_connections()
+                conf_chk = ConfigurationServices.get_user_configuration_by_stock_symbol(user=user, stock_symbol=symbol)
+                ov_chk = conf_chk.get("overview_config") if conf_chk else None
+                if ov_chk is not None and not ov_chk.is_buy_hand:
+                    return True
+            except Exception as chk_e:
+                logger.warning(f"[{symbol}] Lỗi kiểm tra cờ is_buy_hand: {chk_e}")
+            return False
+
         try:
+            if buy_session_token is None or _is_buy_stopped(check_db=True):
+                stopped_by_user = True
+                logger.info(f"[{symbol}] Yêu cầu mua tay đã bị dừng trước khi bắt đầu.")
+                return
+
             # Xác định thời gian bắt đầu và thời gian kết thúc (sau 2 tiếng)
             start_time = datetime.now()
             end_time = start_time + timedelta(hours=2)
@@ -930,6 +960,11 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
 
                 vnindex_data_trading, vnindex_data_following, stock_data_trading, stock_data_following, stock_data_trading_second, stock_data_following_second = prepare_data_for_buy()
                 
+                if _is_buy_stopped(check_db=True):
+                    stopped_by_user = True
+                    logger.info(f"[{symbol}] Dừng Mua ngay trước khi đặt lệnh do người dùng đã yêu cầu ngừng.")
+                    return
+
                 if stock_data_trading is None or stock_data_trading.empty:
                     logger.info('Download data không thành công (Mua ngay), bỏ qua!')
                     message_download = f'Không tải được dữ liệu mã {symbol}, hủy yêu cầu mua tay. Vui lòng thử lại sau ít phút'
@@ -962,6 +997,11 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
             while is_use_chart_action and datetime.now() < end_time:
                 close_old_connections()
                 logger.info(f'Xu ly lenh mua tay theo chart {symbol} ')
+                if not is_hand_trade_session_active(user.id, symbol, "B", expected_token=buy_session_token):
+                    logger.info(f'Dừng mua tay cổ phiếu {symbol} ngay lập tức theo cờ dừng Redis.')
+                    stopped_by_user = True
+                    message_stop_buy = 'Đã yêu cầu ngừng mua tay'
+                    break
                 # Kiểm tra is_buy_hand mỗi 3 giây        
                 try:
                     configuration = ConfigurationServices.get_user_configuration_by_stock_symbol(user=user, stock_symbol=symbol)
@@ -978,6 +1018,7 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
 
                 if not is_buy_hand:
                     logger.info(f'Dừng mua tay cổ phiếu {symbol}: {is_buy_hand}')
+                    stopped_by_user = True
                     message_stop_buy = 'Đã yêu cầu ngừng mua tay'
                     break  # Thoát khỏi vòng while và tiếp tục đoạn code phía sau
 
@@ -1031,6 +1072,13 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                     except Exception as e:
                         logger.info(f'Lỗi khi lấy lại cấu hình cho {symbol}: {e}')
                         # Tiếp tục dùng config cũ nếu lỗi
+
+                    # Chốt kiểm tra lại cờ dừng ngay sau khi tải dữ liệu (tránh vẫn check mua & đặt lệnh khi FE vừa bấm Ngừng)
+                    if _is_buy_stopped(check_db=False) or not getattr(overview_config, "is_buy_hand", True):
+                        logger.info(f'Dừng mua tay theo chart {symbol} sau khi tải dữ liệu do người dùng đã yêu cầu ngừng.')
+                        stopped_by_user = True
+                        message_stop_buy = 'Đã yêu cầu ngừng mua tay'
+                        break
 
                     is_buy, buy_reason = should_buy_trading(
                         trading_config=trading_config,
@@ -1102,11 +1150,16 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                     logger.info(f"❌ Lỗi khi gửi tin nhắn: {e}") 
   
             is_send_order_buy = False   
-            if status_buy == SignalTelegramEnum.BUY_REQUEST_SUCCESS:
+            if status_buy == SignalTelegramEnum.BUY_REQUEST_SUCCESS and not stopped_by_user:
                 logger.info(f'bắt đầu hàm đặt lệnh mua tay {symbol}')
                 
                 # Refresh dữ liệu ngay trước khi đặt lệnh để lấy giá khớp mới nhất (đặc biệt quan trọng cho Mua Ngay)
                 vnindex_data_trading, vnindex_data_following, stock_data_trading, stock_data_following, stock_data_trading_second, stock_data_following_second = prepare_data_for_buy()
+
+                if _is_buy_stopped(check_db=True):
+                    stopped_by_user = True
+                    logger.info(f"[{symbol}] Dừng trước khi đặt lệnh mua tay do người dùng đã yêu cầu ngừng.")
+                    return
 
                 buy_messages = [] # Danh sách lưu trữ các tin nhắn chi tiết của lô lệnh
                 timezone = pytz.timezone('Asia/Ho_Chi_Minh')
@@ -1304,7 +1357,12 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                             send_message_telegram(user, MessageTypeEnum.ACT, msg_over_pp)
                             return
 
-                        # Chốt kiểm tra lại khung giờ mua ngay trước khi gửi lệnh đầu tiên lên sàn
+                        # Chốt kiểm tra lại cờ dừng và khung giờ mua ngay trước khi gửi lệnh đầu tiên lên sàn
+                        if _is_buy_stopped(check_db=True):
+                            stopped_by_user = True
+                            logger.info(f"[{symbol}] Dừng đặt lệnh mua tay ngay trước lệnh đầu tiên do người dùng đã yêu cầu ngừng.")
+                            return
+
                         if not is_valid_time_to_buy(following_config):
                             msg_time_buy = f"⚠️ Đã vượt khung giờ mua mã {symbol}, hủy đặt lệnh mua tay!"
                             logger.info(msg_time_buy)
@@ -1314,6 +1372,10 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
 
                         total_planned = len(planned_orders)
                         for idx, plan in enumerate(planned_orders):
+                            if _is_buy_stopped(check_db=False):
+                                stopped_by_user = True
+                                logger.info(f"[{symbol}] Dừng rải lệnh mua tay giữa chừng trước lệnh thứ {idx+1}/{total_planned} do người dùng đã yêu cầu ngừng.")
+                                break
                             price = plan['price']
                             volume_buy = plan['volume']
                             order_label = "Lệnh mua nhạy cảm" if plan['is_sensitive'] else f"Lệnh mua lần {idx+1}/{total_planned}"
@@ -1391,14 +1453,20 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                     send_telegram_message_batch(user, MessageTypeEnum.OVERALL, buy_messages)
                     send_telegram_message_batch(user, MessageTypeEnum.ACT, buy_messages)
         
+                # Nếu người dùng bấm Ngừng đúng lúc đang rải lệnh -> hủy ngay các lệnh vừa lỡ gửi trong batch
+                if stopped_by_user and is_send_order_buy:
+                    pending_after_stop = handle_orders_not_matched(user_name, account, symbol, request_url, session, asp_net_session, 'B')
+                    if isinstance(pending_after_stop, list) and len(pending_after_stop) > 0:
+                        cancel_buy_order(user, user_name, account, symbol, request_url, session, 'Người dùng dừng mua tay', "B")
+
                 logger.info(f'kết thúc hàm đặt lệnh request buy {symbol}')        
 
             # Update buy order
-            if is_send_order_buy: 
+            if is_send_order_buy and not stopped_by_user: 
                 limited_times = time_to_buy // sleeping_time_buy
                 limited_price_to_buy = start_price - add_price_buy + slippage_buy
                 interval_check = 10  # Kiểm tra tổng quát mỗi 10 giây
-                interval_stock_check = 2  # Kiểm tra khớp lệnh mỗi 2 giây
+                interval_stock_check = 2  # Kiểm tra cờ dừng & khớp lệnh mỗi 2 giây
                 should_break_loop = False  # Flag để thoát khỏi vòng for
                 is_matched_all = False
                 
@@ -1419,6 +1487,17 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                             break
                         time.sleep(sleep_time)
                         try:
+                            # 0. Kiểm tra cờ dừng mua tay mỗi 2 giây cho CẢ Mua ngay lẫn Mua theo chart
+                            if _is_buy_stopped(check_db=True):
+                                logger.info(f'Dừng mua tay {symbol} do người dùng đã yêu cầu ngừng (is_buy_hand=False / Redis stop).')
+                                stopped_by_user = True
+                                pending_left = handle_orders_not_matched(user_name, account, symbol, request_url, session, asp_net_session, 'B')
+                                if isinstance(pending_left, list) and len(pending_left) > 0:
+                                    if cancel_buy_order(user, user_name, account, symbol, request_url, session, 'Người dùng dừng mua tay', "B") is False:
+                                        is_cancel_success = False
+                                should_break_loop = True
+                                break
+
                             # 1. Kiểm tra giới hạn giá trị thị trường
                             current_time = time.time()
                             if current_time - last_general_check >= interval_check:
@@ -1451,21 +1530,17 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                                         is_cancel_success = False
                                     should_break_loop = True
                                     break
- 
-                                # 3. Kiểm tra nếu tín hiệu mua tay (Chart Action) bị tắt hoặc hết hạn
-                                if is_use_chart_action:
-                                    conf_tmp = ConfigurationServices.get_user_configuration_by_stock_symbol(user=user, stock_symbol=symbol)
-                                    if not conf_tmp.get("overview_config").is_buy_hand:
-                                        logger.info(f'Dừng mua tay {symbol} do flag is_buy_hand đã tắt.')
-                                        if cancel_buy_order(user, user_name, account, symbol, request_url, session, 'Người dùng dừng mua tay', "B") is False:
-                                            is_cancel_success = False
-                                        should_break_loop = True
-                                        break
                         except Exception as e:
                             logger.warning(f"Lỗi khi kiểm tra trạng thái trong lúc chờ mua tay {symbol}: {e}")
                             continue
 
                     if should_break_loop:
+                        break
+
+                    # Chốt kiểm tra lại cờ dừng ngay trước khi sửa lệnh (tránh nhầm lệnh đã hủy là đã khớp hết)
+                    if _is_buy_stopped(check_db=True):
+                        logger.info(f'Dừng sửa lệnh mua tay {symbol} do người dùng đã yêu cầu ngừng.')
+                        stopped_by_user = True
                         break
 
                     # === THỰC HIỆN CẬP NHẬT GIÁ VÀ SỬA LỆNH ===
@@ -1533,7 +1608,11 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                                 res_matcheds.append(o)
                             elif o_time and round_start_time_str and o_time >= round_start_time_str:
                                 res_matcheds.append(o)
-                    msg_end = f'✅ Hoàn tất tiến trình mua tay mã {symbol}.'
+                    msg_end = (
+                        f'🛑 Đã dừng tiến trình mua tay mã {symbol} theo yêu cầu người dùng.'
+                        if stopped_by_user
+                        else f'✅ Hoàn tất tiến trình mua tay mã {symbol}.'
+                    )
                     time_now = datetime.now(timezone)
                     start_time_order = time_now.strftime("%H:%M:%S ngày %d-%m-%Y")
                     message_buy_matched = []
@@ -1549,7 +1628,7 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                                 'stock': order['symbol'], 'price': order['showPrice'],
                                 'volume': order['volume'], 'status': order['status']
                             })
-                    else:
+                    elif not stopped_by_user:
                         buy_matched_overrall_attrs = {
                             'user_account': account, 'stock': symbol,
                             'number_order': '0 (Không có lệnh nào khớp)', 'start_time_order': start_time_order,
@@ -1559,10 +1638,12 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
                     send_telegram_message_batch(user, MessageTypeEnum.OVERALL, message_buy_matched)
                     send_telegram_message_batch(user, MessageTypeEnum.ACT, message_buy_matched)
                     
-                    # Mở chốt lãi
-                    ConfigurationServices.update_all_take_profit_flags_true(user, stock_id)
-                    # Hủy lệnh sót
-                    cancel_buy_order(user, user_name, account, symbol, request_url, session, 'Hủy các lệnh mua còn sót lại', "B")
+                    # Chỉ mở chốt lãi khi hoàn tất bình thường hoặc thực sự có lệnh khớp trước lúc dừng
+                    if not stopped_by_user or res_matcheds:
+                        ConfigurationServices.update_all_take_profit_flags_true(user, stock_id)
+                    # Hủy lệnh sót nếu còn PENDING
+                    if not stopped_by_user:
+                        cancel_buy_order(user, user_name, account, symbol, request_url, session, 'Hủy các lệnh mua còn sót lại', "B")
                 except Exception as e:
                     logger.error(f"Lỗi tổng kết matched orders cho {symbol}: {e}")
         except Exception as e:
@@ -1572,12 +1653,15 @@ def process_buy_request(prepared: dict, user: User, vnindex_stock: any, vps_acco
             send_message_telegram(user, MessageTypeEnum.ACT, message_fatal)
         finally:
             logger.info(f'Finalizing process_buy_request for {symbol}')
-            revert_status_request_trade(user, stock_id, reset_is_trading=is_update_success)
+            if should_cleanup_hand_trade_session(user.id, symbol, "B", buy_session_token):
+                revert_status_request_trade(user, stock_id, reset_is_trading=is_update_success, stock_name=symbol, side="B")
+            else:
+                logger.info(f'[{symbol}] Bỏ qua revert_status_request_trade (B) vì đã có phiên mua tay mới hơn đang chạy.')
     else:
         message_cancel = f'Ngoài khung giờ mua mã {symbol}, hủy yêu cầu mua tay.'
         send_message_telegram(user, MessageTypeEnum.OVERALL, message_cancel)
         send_message_telegram(user, MessageTypeEnum.ACT, message_cancel)
-        revert_status_request_trade(user, stock_id, reset_is_trading=False)
+        revert_status_request_trade(user, stock_id, reset_is_trading=False, stock_name=symbol, side="B")
 
 def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_account: Account, stock_id: str, limit_number_stocks: int, limit_total_market_value: int, request_buy: bool, request_sell: bool, volume_sell: str, is_use_chart_action: bool):
     # Các giá trị mặc định    
@@ -1620,11 +1704,36 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
         messages_to_sell = 'Bán tay'
         price_to_start = None  # Khởi tạo giá trị mặc định
         is_update_success = False # Flag để kiểm tra xem đã lock thành công chưa
+        stopped_by_user = False
+        sell_session_token = attach_hand_trade_session(
+            user.id, symbol, "S", db_flag_active=bool(getattr(overview_config, "is_sell_hand", True))
+        )
         vnindex_data_trading_second = None
         vnindex_data_following_second = None
         stock_data_trading_second = None
         stock_data_following_second = None
+
+        def _is_sell_stopped(check_db=True):
+            if not is_hand_trade_session_active(user.id, symbol, "S", expected_token=sell_session_token):
+                return True
+            if not check_db:
+                return False
+            try:
+                close_old_connections()
+                conf_chk = ConfigurationServices.get_user_configuration_by_stock_symbol(user=user, stock_symbol=symbol)
+                ov_chk = conf_chk.get("overview_config") if conf_chk else None
+                if ov_chk is not None and not ov_chk.is_sell_hand:
+                    return True
+            except Exception as chk_e:
+                logger.warning(f"[{symbol}] Lỗi kiểm tra cờ is_sell_hand: {chk_e}")
+            return False
+
         try:
+            if sell_session_token is None or _is_sell_stopped(check_db=True):
+                stopped_by_user = True
+                logger.info(f"[{symbol}] Yêu cầu bán tay đã bị dừng trước khi bắt đầu.")
+                return
+
             # Thử chiếm quyền giao dịch (Lock) với retry để tránh xung đột với tiến trình tự động vừa kết thúc
             max_retries = 3
             for retry_count in range(max_retries):
@@ -1688,6 +1797,11 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                     
                 vnindex_data_trading, vnindex_data_following, stock_data_trading, stock_data_following, stock_data_trading_second, stock_data_following_second = prepare_data_for_sell()
 
+                if _is_sell_stopped(check_db=True):
+                    stopped_by_user = True
+                    logger.info(f"[{symbol}] Dừng Bán ngay trước khi đặt lệnh do người dùng đã yêu cầu ngừng.")
+                    return
+
                 if stock_data_trading is None or stock_data_trading.empty:
                     logger.info('Download data không thành công (Bán ngay), bỏ qua!')
                     message_download = f'Không tải được dữ liệu mã {symbol}, hủy yêu cầu bán tay. Vui lòng thử lại sau ít phút!'
@@ -1719,6 +1833,11 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
 
             while is_use_chart_action and datetime.now() < end_time:
                 close_old_connections()
+                if not is_hand_trade_session_active(user.id, symbol, "S", expected_token=sell_session_token):
+                    logger.info(f'Dừng bán tay cổ phiếu {symbol} ngay lập tức theo cờ dừng Redis.')
+                    stopped_by_user = True
+                    message_stop_sell = 'Yêu cầu dừng bán tay'
+                    break
                 # Kiểm tra is_sell_hand mỗi 3 giây
                 try:
                     configuration = ConfigurationServices.get_user_configuration_by_stock_symbol(user=user, stock_symbol=symbol)
@@ -1735,6 +1854,7 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
             
                 if not is_sell_hand:
                     logger.info(f'Dừng bán tay cổ phiếu {symbol} : {is_sell_hand}')
+                    stopped_by_user = True
                     message_stop_sell = 'Yêu cầu dừng bán tay'
                     break  # Thoát khỏi vòng while và tiếp tục đoạn code phía sau
 
@@ -1789,6 +1909,13 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                     except Exception as e:
                         logger.info(f'Lỗi khi lấy lại cấu hình cho {symbol}: {e}')
                         # Tiếp tục dùng config cũ nếu lỗi
+
+                    # Chốt kiểm tra lại cờ dừng ngay sau khi tải dữ liệu (tránh vẫn check bán & đặt lệnh khi FE vừa bấm Ngừng)
+                    if _is_sell_stopped(check_db=False) or not getattr(overview_config, "is_sell_hand", True):
+                        logger.info(f'Dừng bán tay theo chart {symbol} sau khi tải dữ liệu do người dùng đã yêu cầu ngừng.')
+                        stopped_by_user = True
+                        message_stop_sell = 'Yêu cầu dừng bán tay'
+                        break
 
                     is_sell, sell_reason = should_sell_trading(
                         trading_config=trading_config,
@@ -1856,11 +1983,16 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                 except Exception as e:
                     logger.info(f"❌ Lỗi khi gửi tin nhắn: {e}") 
             is_send_order_sell = False   
-            if status_sell == SignalTelegramEnum.SELL_REQUEST_SUCCESS:
+            if status_sell == SignalTelegramEnum.SELL_REQUEST_SUCCESS and not stopped_by_user:
                 logger.info(f'bắt đầu đặt lệnh sell request {symbol}')
                 
                 # Refresh dữ liệu ngay trước khi đặt lệnh để lấy giá khớp mới nhất (đặc biệt quan trọng cho Bán Ngay)
                 vnindex_data_trading, vnindex_data_following, stock_data_trading, stock_data_following, stock_data_trading_second, stock_data_following_second = prepare_data_for_sell()
+
+                if _is_sell_stopped(check_db=True):
+                    stopped_by_user = True
+                    logger.info(f"[{symbol}] Dừng trước khi đặt lệnh bán tay do người dùng đã yêu cầu ngừng.")
+                    return
                 
                 timezone = pytz.timezone('Asia/Ho_Chi_Minh')
                 if stock_data_trading is None or stock_data_trading.empty:
@@ -1969,7 +2101,12 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                         send_message_telegram(user, MessageTypeEnum.OVERALL, msg_lock)
                         return
 
-                    # Chốt kiểm tra lại khung giờ bán ngay trước khi gửi lệnh đầu tiên lên sàn
+                    # Chốt kiểm tra lại cờ dừng và khung giờ bán ngay trước khi gửi lệnh đầu tiên lên sàn
+                    if _is_sell_stopped(check_db=True):
+                        stopped_by_user = True
+                        logger.info(f"[{symbol}] Dừng đặt lệnh bán tay ngay trước lệnh đầu tiên do người dùng đã yêu cầu ngừng.")
+                        return
+
                     if not is_valid_time_to_sell(following_config):
                         msg_time_sell = f"⚠️ Đã vượt khung giờ bán mã {symbol}, hủy đặt lệnh bán tay!"
                         logger.info(msg_time_sell)
@@ -2038,6 +2175,10 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                             )
 
                             for i in range(number_to_order):
+                                if _is_sell_stopped(check_db=False):
+                                    stopped_by_user = True
+                                    logger.info(f"[{symbol}] Dừng rải lệnh bán tay giữa chừng trước lệnh thứ {i+1}/{number_to_order} do người dùng đã yêu cầu ngừng.")
+                                    break
                                 divisor = number_to_order - i
                                 if i != number_to_order - 1:
                                     volume_sell_step = round_to_nearest_hundred(volume / divisor)
@@ -2103,13 +2244,19 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                     send_telegram_message(user, MessageTypeEnum.ACT, status_signal=status_sell, **sell_attrs)
                     send_telegram_message_batch(user, MessageTypeEnum.OVERALL, sell_messages)
                     send_telegram_message_batch(user, MessageTypeEnum.ACT, sell_messages) 
+                if stopped_by_user and is_send_order_sell:
+                    pending_after_stop = handle_orders_not_matched(user_name, account, symbol, request_url, session, asp_net_session, 'S')
+                    if isinstance(pending_after_stop, list) and len(pending_after_stop) > 0:
+                        cancel_sell_order(user, user_name, account, symbol, request_url, session, 'Người dùng dừng bán tay', "S")
+
                 logger.info('kết thúc hàm đặt lệnh sell')
         
-            if is_send_order_sell:
+            if is_send_order_sell and not stopped_by_user:
                 limited_times = time_to_sell // sleeping_time_sell
                 limited_price_to_sell = start_price + add_price_sell - slippage_sell
                 logger.info(f'check limit_price_to_sell {symbol}: {limited_price_to_sell}')
-                interval_check = 10  # Kiểm tra mỗi 10 giây
+                interval_check = 10  # Kiểm tra tổng quát mỗi 10 giây
+                interval_stop_check = 2  # Kiểm tra cờ dừng mỗi 2 giây
                 should_break_loop = False  # Flag để thoát khỏi vòng for
                 is_matched_all = False
             
@@ -2117,48 +2264,63 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                     if should_break_loop:
                         break
                     
-                    # Sleep period with periodic status checks
+                    # Sleep period with fast 2s stop checks & 10s periodic status checks
                     start_sleep_time = time.time()
+                    last_general_check = time.time()
                     while time.time() - start_sleep_time < sleeping_time_sell:
                         # connection.close()  # Close connection before sleep (Bỏ đi để tránh DB deadlock)
                         remaining = sleeping_time_sell - (time.time() - start_sleep_time)
-                        sleep_time = min(interval_check, remaining)
+                        sleep_time = min(interval_stop_check, remaining)
                         if sleep_time <= 0:
                             break
                         time.sleep(sleep_time)
                         
-                        logger.info(f"[{symbol}] Đang trong chu kỳ chờ sửa lệnh bán. Đã qua {int(time.time() - start_sleep_time)}s / {int(sleeping_time_sell)}s")
                         try:
-                            # 1. Kiểm tra cấu hình và lệnh dừng
-                            configuration = ConfigurationServices.get_user_configuration_by_stock_symbol(user=user, stock_symbol=symbol)
-                            if configuration:
-                                overview_config = configuration.get("overview_config", {})
-                                is_block_sell_stock = overview_config.is_block_sell
-                                is_sell_hand = overview_config.is_sell_hand
-                                
-                                if is_block_sell_stock:
-                                    logger.info(f'{symbol} đã bị chặn bán, hủy lệnh bán tay.')
-                                    cancel_sell_order(user, user_name, account, symbol, request_url, session, 'Đã bị chặn bán', "S")
-                                    should_break_loop = True
-                                    break
-                                
-                                if not is_sell_hand:
-                                    logger.info(f'{symbol} Đã tắt bán tay, hủy lệnh bán tay.')
+                            # 0. Kiểm tra cờ dừng bán tay mỗi 2 giây cho CẢ Bán ngay lẫn Bán theo chart
+                            if _is_sell_stopped(check_db=True):
+                                logger.info(f'{symbol} Đã tắt bán tay, dừng tiến trình bán tay.')
+                                stopped_by_user = True
+                                pending_left = handle_orders_not_matched(user_name, account, symbol, request_url, session, asp_net_session, 'S')
+                                if isinstance(pending_left, list) and len(pending_left) > 0:
                                     cancel_sell_order(user, user_name, account, symbol, request_url, session, 'Đã tắt bán tay', "S")
-                                    should_break_loop = True
-                                    break
-                            
-                            if not is_valid_time_to_sell(following_config):
-                                logger.info(f'{symbol} Đã vượt khung giờ bán, hủy lệnh bán tay.')
-                                cancel_sell_order(user, user_name, account, symbol, request_url, session, 'Đã vượt khung giờ bán', "S")
                                 should_break_loop = True
                                 break
+
+                            current_time = time.time()
+                            if current_time - last_general_check >= interval_check:
+                                last_general_check = current_time
+                                logger.info(f"[{symbol}] Đang trong chu kỳ chờ sửa lệnh bán. Đã qua {int(current_time - start_sleep_time)}s / {int(sleeping_time_sell)}s")
+                                # 1. Kiểm tra chặn bán & khung giờ bán
+                                configuration = ConfigurationServices.get_user_configuration_by_stock_symbol(user=user, stock_symbol=symbol)
+                                if configuration:
+                                    overview_config = configuration.get("overview_config", {})
+                                    if configuration.get("following_config"):
+                                        following_config = configuration.get("following_config")
+                                    is_block_sell_stock = overview_config.is_block_sell
+                                    
+                                    if is_block_sell_stock:
+                                        logger.info(f'{symbol} đã bị chặn bán, hủy lệnh bán tay.')
+                                        cancel_sell_order(user, user_name, account, symbol, request_url, session, 'Đã bị chặn bán', "S")
+                                        should_break_loop = True
+                                        break
+                                
+                                if not is_valid_time_to_sell(following_config):
+                                    logger.info(f'{symbol} Đã vượt khung giờ bán, hủy lệnh bán tay.')
+                                    cancel_sell_order(user, user_name, account, symbol, request_url, session, 'Đã vượt khung giờ bán', "S")
+                                    should_break_loop = True
+                                    break
                                 
                         except Exception as loop_e:
                             logger.warning(f"Lỗi trong vòng lặp chờ bán tay {symbol}: {loop_e}")
                             # Tiếp tục chờ nếu có lỗi nhỏ trong check status
 
                     if should_break_loop:
+                        break
+
+                    # Chốt kiểm tra lại cờ dừng ngay trước khi sửa lệnh bán
+                    if _is_sell_stopped(check_db=True):
+                        logger.info(f'Dừng sửa lệnh bán tay {symbol} do người dùng đã yêu cầu ngừng.')
+                        stopped_by_user = True
                         break
 
                     # Download data once per modification iteration (not every 10s)
@@ -2227,7 +2389,11 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                                 res_matcheds.append(o)
                             elif o_time and round_start_time_str and o_time >= round_start_time_str:
                                 res_matcheds.append(o)
-                    msg_end = f'✅ Hoàn tất tiến trình bán tay mã {symbol}.'
+                    msg_end = (
+                        f'🛑 Đã dừng tiến trình bán tay mã {symbol} theo yêu cầu người dùng.'
+                        if stopped_by_user
+                        else f'✅ Hoàn tất tiến trình bán tay mã {symbol}.'
+                    )
                     time_now = datetime.now(timezone)
                     start_time_order = time_now.strftime("%H:%M:%S ngày %d-%m-%Y")
                     message_sell_matched = []
@@ -2251,7 +2417,7 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                                 'volume': order['volume'],
                                 'status': order['status']
                             })
-                    else:
+                    elif not stopped_by_user:
                         sell_matched_overrall_attrs = {
                             'user_account': account,
                             'stock': symbol,
@@ -2271,8 +2437,9 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
                     message = f'Không lấy được thông tin các lệnh bán tay đã khớp mã {symbol}'
                     send_message_telegram(user, MessageTypeEnum.OVERALL, message)
                     send_message_telegram(user, MessageTypeEnum.ACT, message)
-            # Hủy tất cả các lệnh nếu còn đặt
-                cancel_sell_order(user, user_name, account, symbol, request_url, session, 'Hết thời gian đặt lệnh bán tay', "S")
+                # Hủy tất cả các lệnh nếu còn đặt
+                if not stopped_by_user:
+                    cancel_sell_order(user, user_name, account, symbol, request_url, session, 'Hết thời gian đặt lệnh bán tay', "S")
         except Exception as e:
             logger.error(f'⚠️ FATAL ERROR in process_sell_request {symbol}: {e}', exc_info=True)
             message_fatal = f'🔴 **Lỗi hệ thống khi BÁN TAY mã {symbol}**: {str(e)[:200]}...\nTiến trình đã tạm dừng để đảm bảo an toàn.'
@@ -2280,12 +2447,15 @@ def process_sell_request(prepared: dict, user: User, vnindex_stock: any, vps_acc
             send_message_telegram(user, MessageTypeEnum.ACT, message_fatal)
         finally:
             logger.info(f'Finalizing process_sell_request for {symbol}')
-            revert_status_request_trade(user, stock_id, reset_is_trading=is_update_success)
+            if should_cleanup_hand_trade_session(user.id, symbol, "S", sell_session_token):
+                revert_status_request_trade(user, stock_id, reset_is_trading=is_update_success, stock_name=symbol, side="S")
+            else:
+                logger.info(f'[{symbol}] Bỏ qua revert_status_request_trade (S) vì đã có phiên bán tay mới hơn đang chạy.')
     else:
         message_cancel = f'Ngoài khung giờ bán mã {symbol}, hủy yêu cầu bán tay.'
         send_message_telegram(user, MessageTypeEnum.OVERALL, message_cancel)
         send_message_telegram(user, MessageTypeEnum.ACT, message_cancel)
-        revert_status_request_trade(user, stock_id, reset_is_trading=False)
+        revert_status_request_trade(user, stock_id, reset_is_trading=False, stock_name=symbol, side="S")
 
 _BUY_FOLLOWING_TTL_SECONDS = 180  # 3 phút: đủ cho phút kế tiếp, tự làm sạch khi nghỉ trưa / sang ngày mới
 _BUY_FOLLOWING_FALLBACK_LOCK = threading.Lock()

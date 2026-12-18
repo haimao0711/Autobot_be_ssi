@@ -1,0 +1,164 @@
+"""Quản lý trạng thái phiên mua/bán tay (session token & cờ dừng tức thời) qua Redis.
+
+Mục tiêu:
+- Truyền tín hiệu dừng từ API (`POST /request-stoptrade`) sang luồng `process_buy_request` /
+  `process_sell_request` trong `celery-worker` tức thì (< 1ms) mà không phụ thuộc `active_trading_threads`.
+- Phân biệt rạch ròi giữa phiên mua/bán cũ và phiên mới khi người dùng bấm Ngừng rồi bấm Mua/Bán lại ngay,
+  tránh 2 luồng chạy song song hoặc `finally` của luồng cũ ghi đè cờ `is_buy_hand`/`is_trading` của luồng mới.
+- Có fallback thread-safe trong memory (kèm circuit breaker 30s) nếu Redis tạm thời không khả dụng.
+"""
+import logging
+import threading
+import time
+import uuid
+
+logger = logging.getLogger(__name__)
+
+HAND_SESSION_TTL_SECONDS = 3 * 3600  # 3 giờ (lớn hơn timeout tối đa 2 giờ chờ chart)
+STOPPED_SENTINEL = "STOPPED"
+
+_local_lock = threading.Lock()
+_local_sessions = {}  # {redis_key: (expire_ts, value)}
+_redis_unavailable_until = 0.0
+
+
+def _session_key(user_id, symbol: str, side: str) -> str:
+    sym = str(symbol or "").strip().upper()
+    s = str(side or "").strip().upper()
+    return f"trading:hand_session:{s}:{user_id}:{sym}"
+
+
+def _get_redis():
+    global _redis_unavailable_until
+    if time.time() < _redis_unavailable_until:
+        return None
+    try:
+        import redis
+        return redis.StrictRedis.from_url(
+            "redis://redis:6379/0",
+            socket_connect_timeout=1,
+            socket_timeout=1,
+            decode_responses=True,
+        )
+    except Exception:
+        _redis_unavailable_until = time.time() + 30.0
+        return None
+
+
+def _read_key(key: str):
+    global _redis_unavailable_until
+    r = _get_redis()
+    if r is not None:
+        try:
+            val = r.get(key)
+            if val is not None:
+                return val
+        except Exception:
+            _redis_unavailable_until = time.time() + 30.0
+
+    now = time.time()
+    with _local_lock:
+        entry = _local_sessions.get(key)
+        if not entry:
+            return None
+        exp, val = entry
+        if exp <= now:
+            _local_sessions.pop(key, None)
+            return None
+        return val
+
+
+def _write_key(key: str, value: str, ttl: int = HAND_SESSION_TTL_SECONDS) -> None:
+    global _redis_unavailable_until
+    now = time.time()
+    with _local_lock:
+        _local_sessions[key] = (now + ttl, value)
+
+    r = _get_redis()
+    if r is not None:
+        try:
+            r.set(key, value, ex=ttl)
+        except Exception:
+            _redis_unavailable_until = time.time() + 30.0
+
+
+def _delete_key(key: str) -> None:
+    global _redis_unavailable_until
+    with _local_lock:
+        _local_sessions.pop(key, None)
+
+    r = _get_redis()
+    if r is not None:
+        try:
+            r.delete(key)
+        except Exception:
+            _redis_unavailable_until = time.time() + 30.0
+
+
+def start_hand_trade_session(user_id, symbol: str, side: str) -> str:
+    """Khởi tạo 1 phiên mua/bán tay mới khi Frontend bấm Yêu cầu mua/bán."""
+    token = f"{int(time.time() * 1000)}:{uuid.uuid4().hex[:8]}"
+    key = _session_key(user_id, symbol, side)
+    _write_key(key, token)
+    return token
+
+
+def attach_hand_trade_session(user_id, symbol: str, side: str, db_flag_active: bool = True):
+    """Gắn luồng `process_buy_request` / `process_sell_request` vào phiên đang mở.
+
+    - Nếu phiên đã bị đánh dấu `STOPPED` trước khi luồng kịp chạy -> trả về `None` (dừng ngay!).
+    - Nếu đã có `token` từ `request_buy`/`request_sell` -> trả về đúng `token` đó.
+    - Nếu chưa có key trong Redis (vd gọi trực tiếp hoặc Redis vừa restart):
+      - Nếu `db_flag_active` là True -> tạo token mới và trả về.
+      - Nếu `db_flag_active` là False -> trả về `None`.
+    """
+    key = _session_key(user_id, symbol, side)
+    current = _read_key(key)
+    if current == STOPPED_SENTINEL:
+        return None
+    if current:
+        return current
+    if not db_flag_active:
+        return None
+    return start_hand_trade_session(user_id, symbol, side)
+
+
+def stop_hand_trade_session(user_id, symbol: str, side: str = None) -> None:
+    """Đánh dấu dừng ngay lập tức phiên mua/bán tay của mã `symbol`."""
+    if not symbol:
+        return
+    sides = (side,) if side in ("B", "S") else ("B", "S")
+    for s in sides:
+        _write_key(_session_key(user_id, symbol, s), STOPPED_SENTINEL)
+
+
+def is_hand_trade_session_active(user_id, symbol: str, side: str, expected_token: str = None) -> bool:
+    """Kiểm tra phiên mua/bán tay còn hợp lệ để tiếp tục chạy không."""
+    if expected_token is None:
+        return False
+    current = _read_key(_session_key(user_id, symbol, side))
+    if current == STOPPED_SENTINEL:
+        return False
+    if current is not None and current != expected_token:
+        # Đã có phiên mua/bán mới hơn ghi đè -> luồng cũ phải dừng ngay
+        return False
+    return True
+
+
+def should_cleanup_hand_trade_session(user_id, symbol: str, side: str, expected_token: str) -> bool:
+    """Kiểm tra trong block `finally`: chỉ được reset DB (`is_buy_hand`/`is_trading`) nếu chưa có phiên mới ghi đè.
+
+    - Trả về True nếu key vẫn là `expected_token`, hoặc `STOPPED`, hoặc rỗng.
+    - Trả về False nếu đã có một `token` KHÁC đang chạy (người dùng bấm Ngừng rồi bấm Mua/Bán lại ngay).
+    """
+    if not expected_token:
+        return False
+    key = _session_key(user_id, symbol, side)
+    current = _read_key(key)
+    if current is None or current == STOPPED_SENTINEL:
+        return True
+    if current == expected_token:
+        _delete_key(key)
+        return True
+    # Đang có 1 phiên mới khác token -> KHÔNG được dọn đè lên phiên mới!
+    return False

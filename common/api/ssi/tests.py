@@ -866,3 +866,53 @@ class DiscordSenderTest(TestCase):
         self.sender._update_pacing_from_headers(url, resp_204)
         next_ts = self.sender._get_webhook_next_ts(url)
         self.assertGreaterEqual(next_ts - before, 3.5)
+
+
+class HandTradeStateTest(TestCase):
+    def setUp(self):
+        from apps.trading.service import hand_trade_state
+        self.state = hand_trade_state
+        self.state._local_sessions.clear()
+        self.state._redis_unavailable_until = float("inf")
+
+    def test_normal_start_attach_and_cleanup(self):
+        tok = self.state.start_hand_trade_session(1, "pdr", "B")
+        attached = self.state.attach_hand_trade_session(1, "PDR", "B")
+        self.assertEqual(attached, tok)
+        self.assertTrue(self.state.is_hand_trade_session_active(1, "PDR", "B", expected_token=tok))
+        self.assertTrue(self.state.should_cleanup_hand_trade_session(1, "PDR", "B", expected_token=tok))
+
+    def test_stop_before_worker_attaches_blocks_execution(self):
+        self.state.start_hand_trade_session(1, "CSV", "B")
+        self.state.stop_hand_trade_session(1, "CSV", side="B")
+        attached = self.state.attach_hand_trade_session(1, "CSV", "B", db_flag_active=True)
+        self.assertIsNone(attached)
+        self.assertFalse(self.state.is_hand_trade_session_active(1, "CSV", "B", expected_token=attached))
+
+    def test_stop_then_immediate_restart_does_not_clobber_new_session(self):
+        t1 = self.state.start_hand_trade_session(1, "VNM", "B")
+        attached_1 = self.state.attach_hand_trade_session(1, "VNM", "B")
+        self.assertEqual(attached_1, t1)
+
+        # User bấm Ngừng rồi bấm Mua lại ngay trước khi luồng cũ kịp thoát
+        self.state.stop_hand_trade_session(1, "VNM", side="B")
+        t2 = self.state.start_hand_trade_session(1, "VNM", "B")
+        self.assertNotEqual(t1, t2)
+
+        # Luồng cũ phải phát hiện đã bị thay thế và KHÔNG được cleanup đè lên phiên mới
+        self.assertFalse(self.state.is_hand_trade_session_active(1, "VNM", "B", expected_token=t1))
+        self.assertFalse(self.state.should_cleanup_hand_trade_session(1, "VNM", "B", expected_token=t1))
+
+        # Phiên mới vẫn hoạt động bình thường
+        self.assertTrue(self.state.is_hand_trade_session_active(1, "VNM", "B", expected_token=t2))
+
+    def test_buy_and_sell_sides_isolated(self):
+        tb = self.state.start_hand_trade_session(1, "FPT", "B")
+        ts = self.state.start_hand_trade_session(1, "FPT", "S")
+        self.state.stop_hand_trade_session(1, "FPT", side="B")
+        self.assertFalse(self.state.is_hand_trade_session_active(1, "FPT", "B", expected_token=tb))
+        self.assertTrue(self.state.is_hand_trade_session_active(1, "FPT", "S", expected_token=ts))
+
+        # Stop không truyền side -> dừng cả 2 chiều
+        self.state.stop_hand_trade_session(1, "FPT", side=None)
+        self.assertFalse(self.state.is_hand_trade_session_active(1, "FPT", "S", expected_token=ts))

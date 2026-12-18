@@ -578,20 +578,92 @@ class ConfigurationOverviewServices:
         ConfigurationOverviewServices.invalidate_user_config_cache(user.id)
         return {}  # Không có bản ghi nào để cập nhật
 
-    def restart_single_stock_trade_status(user, stock_symbol):
-        # Reset trạng thái cho 1 mã cụ thể
+    @staticmethod
+    def resolve_stock_for_request(user, stock_id=None, stock_name=None, config_id=None):
+        """Tìm đúng đối tượng Stock từ bất kỳ định danh nào Frontend truyền lên (stock_id, stock_name/symbol, hoặc config id)."""
         from apps.stock.models import Stock
-        try:
-            stock = Stock.objects.get(name=stock_symbol)
-            overview_type = ConfigurationTypeServices.get_overview()
+
+        if stock_id not in (None, ""):
+            try:
+                stock = Stock.objects.filter(id=int(stock_id)).first()
+                if stock:
+                    return stock
+            except (TypeError, ValueError):
+                pass
+
+        if stock_name:
+            sym = str(stock_name).strip()
+            if sym:
+                stock = (
+                    Stock.objects.filter(name__iexact=sym).first()
+                    or Stock.objects.filter(symbol__iexact=sym).first()
+                )
+                if stock:
+                    return stock
+
+        for cfg_pk in (config_id, stock_id):
+            if cfg_pk not in (None, ""):
+                try:
+                    cfg = Configuration.objects.filter(id=int(cfg_pk), user=user).select_related('stock').first()
+                    if cfg and cfg.stock:
+                        return cfg.stock
+                except (TypeError, ValueError):
+                    pass
+
+        return None
+
+    @staticmethod
+    def get_hand_trade_flags(user, stock):
+        """Đọc trạng thái hiện tại (is_buy_hand, is_sell_hand) trên toàn bộ bản ghi Overview của mã."""
+        if not stock:
+            return False, False
+        overview_type = ConfigurationTypeServices.get_overview()
+        qs = Configuration.objects.filter(user=user, stock=stock, config_type=overview_type.id)
+        is_buy_hand = qs.filter(is_buy_hand=True).exists()
+        is_sell_hand = qs.filter(is_sell_hand=True).exists()
+        return is_buy_hand, is_sell_hand
+
+    @staticmethod
+    def set_hand_trade_flags(user, stock, is_buy_hand=None, is_sell_hand=None, reset_is_trading=False):
+        """Cập nhật cờ mua/bán tay đồng loạt cho TẤT CẢ bản ghi Overview của (user, stock) để tránh lệch bản ghi."""
+        if not stock:
+            return False
+        overview_type = ConfigurationTypeServices.get_overview()
+        update_kwargs = {}
+        if is_buy_hand is not None:
+            update_kwargs['is_buy_hand'] = bool(is_buy_hand)
+        if is_sell_hand is not None:
+            update_kwargs['is_sell_hand'] = bool(is_sell_hand)
+        if update_kwargs:
+            Configuration.objects.filter(
+                user=user, stock=stock, config_type=overview_type.id
+            ).update(**update_kwargs)
+        if reset_is_trading:
             trading_type = ConfigurationTypeServices.get_trading()
-            
-            Configuration.objects.filter(user=user, stock=stock, config_type=overview_type.id).update(is_buy_hand=False, is_sell_hand=False)
-            Configuration.objects.filter(user=user, stock=stock, config_type=trading_type.id).update(is_trading=False)
-            ConfigurationOverviewServices.invalidate_user_config_cache(user.id)
-            return True
+            Configuration.objects.filter(
+                user=user, stock=stock, config_type=trading_type.id
+            ).update(is_trading=False)
+        ConfigurationOverviewServices.invalidate_user_config_cache(user.id)
+        return True
+
+    def restart_single_stock_trade_status(user, stock_symbol=None, stock_id=None):
+        # Reset trạng thái cho 1 mã cụ thể (hỗ trợ tìm linh hoạt theo stock_id, stock_name/symbol hoặc config_id)
+        try:
+            stock = ConfigurationOverviewServices.resolve_stock_for_request(
+                user=user, stock_id=stock_id, stock_name=stock_symbol
+            )
+            if not stock:
+                logger.warning(f"restart_single_stock_trade_status: không tìm thấy stock (symbol={stock_symbol}, stock_id={stock_id})")
+                return False
+            return ConfigurationOverviewServices.set_hand_trade_flags(
+                user=user,
+                stock=stock,
+                is_buy_hand=False,
+                is_sell_hand=False,
+                reset_is_trading=True,
+            )
         except Exception as e:
-            print(f"Error resetting status for {stock_symbol}: {e}")
+            logger.error(f"Error resetting status for {stock_symbol or stock_id}: {e}")
             return False
     
     def restart_is_trading_configutation(user):

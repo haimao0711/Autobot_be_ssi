@@ -195,7 +195,7 @@ def is_within_time_range(start_time_str, end_time_str, current_time):
 
 from apps.trading.service.math_utils import round_to_unit, round_up_to_unit, calculate_ladder_prices
 
-def revert_status_request_trade(user, stock_id, reset_is_trading=True):
+def revert_status_request_trade(user, stock_id, reset_is_trading=True, stock_name=None, side=None):
     from apps.configuration.details.overview.views import ConfigurationOverviewRequestViews
     from django.db import connection
     import time
@@ -204,7 +204,7 @@ def revert_status_request_trade(user, stock_id, reset_is_trading=True):
 
     try:
         view_instance = ConfigurationOverviewRequestViews()
-        view_instance.stop_request_trade(user, stock_id)
+        view_instance.stop_request_trade(user, stock_id, stock_name=stock_name, side=side)
         if reset_is_trading:
             ConfigurationServices.update_is_trading_configuration(user, stock_id, False)
     except Exception as e:
@@ -214,7 +214,7 @@ def revert_status_request_trade(user, stock_id, reset_is_trading=True):
         try:
             # Retry lần 2 sau khi reset connection
             view_instance = ConfigurationOverviewRequestViews()
-            view_instance.stop_request_trade(user, stock_id)
+            view_instance.stop_request_trade(user, stock_id, stock_name=stock_name, side=side)
             if reset_is_trading:
                 ConfigurationServices.update_is_trading_configuration(user, stock_id, False)
         except Exception as retry_e:

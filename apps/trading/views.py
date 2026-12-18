@@ -161,7 +161,7 @@ class TradingViews(APIView):
             print(f"Unexpected error: {e}")
 
     @staticmethod
-    def cancel_request_oder(user, symbol):
+    def cancel_request_oder(user, symbol, cancel_buy=True, cancel_sell=True, stock_id=None):
         try:   
             print('Job cancel_request_oder is running')
             vps_account = AccountService.get_account_by_user(user)
@@ -171,9 +171,11 @@ class TradingViews(APIView):
             account_num = vps_account.account_num
             session_id = vps_account.vps_session_id
             url = api.TRADING_URL 
-            cancel_buy_order(user, account_name, account_num, symbol, url, session_id, 'Yêu cầu ngừng mua tay', "B")
-            cancel_sell_order(user, account_name, account_num, symbol, url, session_id, 'Yêu cầu ngừng bán tay', "S")
-            ConfigurationOverviewServices.restart_single_stock_trade_status(user, symbol) # Reset trạng thái cho 1 mã
+            if cancel_buy:
+                cancel_buy_order(user, account_name, account_num, symbol, url, session_id, 'Yêu cầu ngừng mua tay', "B")
+            if cancel_sell:
+                cancel_sell_order(user, account_name, account_num, symbol, url, session_id, 'Yêu cầu ngừng bán tay', "S")
+            ConfigurationOverviewServices.restart_single_stock_trade_status(user, symbol, stock_id=stock_id) # Reset trạng thái cho 1 mã
                
         except Exception as e:
             print(f"Unexpected error: {e}")
