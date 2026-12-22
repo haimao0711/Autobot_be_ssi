@@ -1107,6 +1107,18 @@ class HandTradeStateTest(TestCase):
             self.assertEqual(res, "OK")
             mock_w1.assert_called_once_with(dummy_stock, 0, 3, 10)
 
+        # 3. download_data phải tái sử dụng _get_http_session() thay vì requests.get trần
+        mock_http_resp = MagicMock()
+        mock_http_resp.status_code = 200
+        mock_http_resp.content = b'{"s":"ok","t":[1797908000],"o":[10.0],"h":[10.5],"l":[9.9],"c":[10.2],"v":[1000]}'
+        sess = stock_services._get_http_session()
+        with patch.object(sess, "get", return_value=mock_http_resp) as mock_sess_get:
+            rows = stock_services.DownloadService.download_data([dummy_stock], CandleEnum.M1, 1)
+            self.assertEqual(mock_sess_get.call_count, 1)
+            self.assertEqual(mock_sess_get.call_args.kwargs.get("timeout"), 5)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["close"], 10.2)
+
     def test_reset_all_user_trading_states_clears_hand_tp_and_scan_lock_isolated(self):
         # User 1 có đủ 3 loại phiên đang chạy: mua tay, bán tay, chốt lãi, scan_lock
         tok_b = self.state.start_hand_trade_session(1, "CEO", "B")

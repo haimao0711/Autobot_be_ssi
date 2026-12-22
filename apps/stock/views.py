@@ -232,13 +232,15 @@ class SetupStockSchedulesView(APIView):
                     'message': '✅ Stock schedules setup completed successfully!',
                     'schedules': [
                         'delete_old_stock_records',
-                        'download_stock_data_w1',
                         'download_stock_data_d1',
+                        'download_stock_data_m1',
+                        'sync_stocks_from_exchange'
+                    ],
+                    'disabled_schedules': [
+                        'download_stock_data_w1',
                         'download_stock_data_h1',
                         'download_stock_data_m15',
                         'download_stock_data_m5',
-                        'download_stock_data_m1',
-                        'sync_stocks_from_exchange'
                     ]
                 }, status=status.HTTP_200_OK)
             else:

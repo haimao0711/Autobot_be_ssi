@@ -8,23 +8,22 @@ import logging
 
 logger = get_task_logger(__name__)
 
+def _disable_unused_periodic_task(task_name: str) -> None:
+    """Tự động tắt PeriodicTask cũ còn sót trong DB Celery Beat để không gọi VNDirect thừa nữa."""
+    try:
+        from django_celery_beat.models import PeriodicTask
+        PeriodicTask.objects.filter(name=task_name, enabled=True).update(enabled=False)
+    except Exception as e:
+        logger.warning(f"Không thể tự động tắt PeriodicTask {task_name}: {e}")
+
+
 @shared_task(bind=True, max_retries=3, default_retry_delay=60)
 def download_stock_data_w1_task(self):
-    """
-    Celery task để download dữ liệu stock W1 (tuần)
-    Chạy vào thứ 2 hàng tuần lúc 9:00
-    """
-    try:
-        close_old_connections()
-        logger.info('Celery job download W1 is running...')
-        result = StockService.download_and_imported_data_to_datbase_chart_w1()
-        logger.info('Celery job download W1 completed successfully')
-        return result
-    except Exception as exc:
-        logger.error(f'Error in download_stock_data_w1_task: {exc}')
-        raise self.retry(exc=exc)
-    finally:
-        close_old_connections()
+    """Đã tắt để giảm tải VNDirect (không có thành phần nào đọc bảng StockW1)."""
+    close_old_connections()
+    _disable_unused_periodic_task('download_stock_data_w1')
+    logger.info('⏭️ Bỏ qua download_stock_data_w1_task (đã tắt để giảm tải VNDirect).')
+    return None
 
 @shared_task(bind=True, max_retries=3, default_retry_delay=60)
 def download_stock_data_d1_task(self):
@@ -46,57 +45,27 @@ def download_stock_data_d1_task(self):
 
 @shared_task(bind=True, max_retries=3, default_retry_delay=60)
 def download_stock_data_h1_task(self):
-    """
-    Celery task để download dữ liệu stock H1 (giờ)
-    Chạy hàng giờ từ 9:00-15:00
-    """
-    try:
-        close_old_connections()
-        logger.info('Celery job download H1 is running...')
-        result = StockService.download_and_imported_data_to_datbase_chart_h1()
-        logger.info('Celery job download H1 completed successfully')
-        return result
-    except Exception as exc:
-        logger.error(f'Error in download_stock_data_h1_task: {exc}')
-        raise self.retry(exc=exc)
-    finally:
-        close_old_connections()
+    """Đã tắt để giảm tải VNDirect (không có thành phần nào đọc bảng StockH1)."""
+    close_old_connections()
+    _disable_unused_periodic_task('download_stock_data_h1')
+    logger.info('⏭️ Bỏ qua download_stock_data_h1_task (đã tắt để giảm tải VNDirect).')
+    return None
 
 @shared_task(bind=True, max_retries=3, default_retry_delay=60)
 def download_stock_data_m15_task(self):
-    """
-    Celery task để download dữ liệu stock M15 (15 phút)
-    Chạy mỗi 15 phút từ 9:00-15:00
-    """
-    try:
-        close_old_connections()
-        logger.info('Celery job download M15 is running...')
-        result = StockService.download_and_imported_data_to_datbase_chart_m15()
-        logger.info('Celery job download M15 completed successfully')
-        return result
-    except Exception as exc:
-        logger.error(f'Error in download_stock_data_m15_task: {exc}')
-        raise self.retry(exc=exc)
-    finally:
-        close_old_connections()
+    """Đã tắt để giảm tải VNDirect (không có thành phần nào đọc bảng StockM15)."""
+    close_old_connections()
+    _disable_unused_periodic_task('download_stock_data_m15')
+    logger.info('⏭️ Bỏ qua download_stock_data_m15_task (đã tắt để giảm tải VNDirect).')
+    return None
 
 @shared_task(bind=True, max_retries=3, default_retry_delay=60)
 def download_stock_data_m5_task(self):
-    """
-    Celery task để download dữ liệu stock M5 (5 phút)
-    Chạy mỗi 5 phút từ 9:00-15:00
-    """
-    try:
-        close_old_connections()
-        logger.info('Celery job download M5 is running...')
-        result = StockService.download_and_imported_data_to_datbase_chart_m5()
-        logger.info('Celery job download M5 completed successfully')
-        return result
-    except Exception as exc:
-        logger.error(f'Error in download_stock_data_m5_task: {exc}')
-        raise self.retry(exc=exc)
-    finally:
-        close_old_connections()
+    """Đã tắt để giảm tải VNDirect (không có thành phần nào đọc bảng StockM5)."""
+    close_old_connections()
+    _disable_unused_periodic_task('download_stock_data_m5')
+    logger.info('⏭️ Bỏ qua download_stock_data_m5_task (đã tắt để giảm tải VNDirect).')
+    return None
 
 @shared_task(bind=True, max_retries=3, default_retry_delay=60)
 def download_stock_data_m1_task(self):

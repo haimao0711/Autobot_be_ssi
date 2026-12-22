@@ -42,7 +42,7 @@ def get_or_create_crontab(minute, hour, day_of_week='*', day_of_month='*', month
             timezone=timezone
         )
 
-def create_or_update_periodic_task(name, crontab, task, args='[]', queue='default'):
+def create_or_update_periodic_task(name, crontab, task, args='[]', queue='default', enabled=True):
     """
     Tạo hoặc cập nhật PeriodicTask, xử lý duplicate nếu có
     """
@@ -55,7 +55,7 @@ def create_or_update_periodic_task(name, crontab, task, args='[]', queue='defaul
             crontab=crontab,
             task=task,
             args=args,
-            enabled=True,
+            enabled=enabled,
             queue=queue
         )
     elif count == 1:
@@ -63,7 +63,7 @@ def create_or_update_periodic_task(name, crontab, task, args='[]', queue='defaul
         task_obj.crontab = crontab
         task_obj.task = task
         task_obj.args = args
-        task_obj.enabled = True
+        task_obj.enabled = enabled
         task_obj.queue = queue
         task_obj.save()
         return task_obj
@@ -75,7 +75,7 @@ def create_or_update_periodic_task(name, crontab, task, args='[]', queue='defaul
             crontab=crontab,
             task=task,
             args=args,
-            enabled=True,
+            enabled=enabled,
             queue=queue
         )
 
@@ -99,7 +99,7 @@ def setup_stock_schedules():
             queue='default'
         )
         
-        # 2. Download W1 - Thứ 2 hàng tuần lúc 9:00
+        # 2. Download W1 - Đã tắt (không còn thành phần nào đọc bảng StockW1; luồng trading tải live trực tiếp)
         schedule_w1 = get_or_create_crontab(
             minute='0',
             hour='9',
@@ -109,10 +109,11 @@ def setup_stock_schedules():
             name='download_stock_data_w1',
             crontab=schedule_w1,
             task='apps.stock.tasks.download_stock_data_w1_task',
-            queue='default'
+            queue='default',
+            enabled=False
         )
         
-        # 3. Download D1 - Hàng ngày lúc 9:00
+        # 3. Download D1 - Hàng ngày lúc 9:00 (dùng làm giá tham chiếu fallback trong get_percent_in_de)
         schedule_d1 = get_or_create_crontab(
             minute='0',
             hour='9'
@@ -121,10 +122,11 @@ def setup_stock_schedules():
             name='download_stock_data_d1',
             crontab=schedule_d1,
             task='apps.stock.tasks.download_stock_data_d1_task',
-            queue='default'
+            queue='default',
+            enabled=True
         )
         
-        # 4. Download H1 - Hàng giờ từ 9:00-15:00
+        # 4. Download H1 - Đã tắt (không còn thành phần nào đọc bảng StockH1)
         schedule_h1 = get_or_create_crontab(
             minute='0',
             hour='9-15'
@@ -133,10 +135,11 @@ def setup_stock_schedules():
             name='download_stock_data_h1',
             crontab=schedule_h1,
             task='apps.stock.tasks.download_stock_data_h1_task',
-            queue='default'
+            queue='default',
+            enabled=False
         )
         
-        # 5. Download M15 - Mỗi 15 phút từ 9:00-15:00
+        # 5. Download M15 - Đã tắt (không còn thành phần nào đọc bảng StockM15)
         schedule_m15 = get_or_create_crontab(
             minute='0,15,30,45',
             hour='9-15'
@@ -145,10 +148,11 @@ def setup_stock_schedules():
             name='download_stock_data_m15',
             crontab=schedule_m15,
             task='apps.stock.tasks.download_stock_data_m15_task',
-            queue='default'
+            queue='default',
+            enabled=False
         )
         
-        # 6. Download M5 - Mỗi 5 phút từ 9:00-15:00
+        # 6. Download M5 - Đã tắt (không còn thành phần nào đọc bảng StockM5)
         schedule_m5 = get_or_create_crontab(
             minute='0,5,10,15,20,25,30,35,40,45,50,55',
             hour='9-15'
@@ -157,10 +161,11 @@ def setup_stock_schedules():
             name='download_stock_data_m5',
             crontab=schedule_m5,
             task='apps.stock.tasks.download_stock_data_m5_task',
-            queue='default'
+            queue='default',
+            enabled=False
         )
         
-        # 7. Download M1 - Mỗi phút từ 9:00-15:00
+        # 7. Download M1 - Mỗi phút từ 9:00-15:00 (dùng cho current_price của /api/config/stock & fallback giá SSI)
         schedule_m1 = get_or_create_crontab(
             minute='*',
             hour='9-15'
@@ -169,7 +174,8 @@ def setup_stock_schedules():
             name='download_stock_data_m1',
             crontab=schedule_m1,
             task='apps.stock.tasks.download_stock_data_m1_task',
-            queue='default'
+            queue='default',
+            enabled=True
         )
         
         # 8. Sync Stocks - Hàng ngày lúc 1:00 sáng
@@ -181,19 +187,17 @@ def setup_stock_schedules():
             name='sync_stocks_from_exchange',
             crontab=schedule_sync,
             task='apps.stock.tasks.sync_stocks_from_exchange_task',
-            queue='default'
+            queue='default',
+            enabled=True
         )
         
-        logger.info("✅ Stock schedules created successfully!")
-        logger.info("Scheduled tasks:")
+        logger.info("✅ Stock schedules updated successfully!")
+        logger.info("Active scheduled tasks:")
         logger.info("  - delete_old_stock_records: Every hour from 9:00-15:00")
-        logger.info("  - download_stock_data_w1: Every Monday at 9:00")
         logger.info("  - download_stock_data_d1: Every day at 9:00")
-        logger.info("  - download_stock_data_h1: Every hour from 9:00-15:00")
-        logger.info("  - download_stock_data_m15: Every 15 minutes from 9:00-15:00")
-        logger.info("  - download_stock_data_m5: Every 5 minutes from 9:00-15:00")
         logger.info("  - download_stock_data_m1: Every minute from 9:00-15:00")
         logger.info("  - sync_stocks_from_exchange: Every day at 1:00")
+        logger.info("Disabled unused tasks (giảm tải VNDirect): w1, h1, m15, m5")
         
         return True
         

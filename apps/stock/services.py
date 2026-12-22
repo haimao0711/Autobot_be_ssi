@@ -318,20 +318,24 @@ class DownloadService:
 
         API_VNDIRECT = "https://dchart-api.vndirect.com.vn/dchart/history"
 
-        HEADERS = {'content-type': 'application/x-www-form-urlencoded',
-                   'User-Agent': 'Mozilla'}
+        HEADERS = {
+            'content-type': 'application/x-www-form-urlencoded',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+        }
         vietnam_tz = pytz.timezone('Asia/Ho_Chi_Minh')
         current_timestamp = datetime.now(vietnam_tz).timestamp()
 
         time_to_download, resolution = DownloadService._convert_chart_type_to_data(
             chart_type=chart_type, download_status=download_status)
-        
+
+        http_session = _get_http_session()
         data_download = []
 
-        for stock in stocks:
-            time_to_download, resolution = DownloadService._convert_chart_type_to_data(
-                chart_type=chart_type, download_status=download_status)
-            
+        for idx, stock in enumerate(stocks):
+            if idx > 0:
+                # Giãn nhẹ 0.03s giữa các mã để tránh burst request liên tiếp vào WAF VNDirect
+                time.sleep(0.03)
+
             params = {
                 "resolution": resolution,
                 "symbol": stock.symbol,
@@ -340,7 +344,7 @@ class DownloadService:
             }
 
             try:
-                res = requests.get(API_VNDIRECT, params=params, headers=HEADERS, timeout=10)
+                res = http_session.get(API_VNDIRECT, params=params, headers=HEADERS, timeout=5)
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout, requests.exceptions.RequestException) as e:
                 print(f"Connection error when downloading {stock.symbol}: {e}")
                 continue
