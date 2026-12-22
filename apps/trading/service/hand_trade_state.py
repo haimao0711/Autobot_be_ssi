@@ -8,6 +8,7 @@ Mục tiêu:
 - Có fallback thread-safe trong memory (kèm circuit breaker 30s) nếu Redis tạm thời không khả dụng.
 """
 import logging
+import os
 import threading
 import time
 import uuid
@@ -20,6 +21,8 @@ STOPPED_SENTINEL = "STOPPED"
 _local_lock = threading.Lock()
 _local_sessions = {}  # {redis_key: (expire_ts, value)}
 _redis_unavailable_until = 0.0
+_redis_client_lock = threading.Lock()
+_redis_client_by_pid = {}  # {pid: redis.StrictRedis}
 
 
 def _session_key(user_id, symbol: str, side: str) -> str:
@@ -29,20 +32,33 @@ def _session_key(user_id, symbol: str, side: str) -> str:
 
 
 def _get_redis():
+    """Trả về Redis client dùng chung ConnectionPool theo PID (an toàn cho Celery prefork & đa luồng)."""
     global _redis_unavailable_until
     if time.time() < _redis_unavailable_until:
         return None
-    try:
-        import redis
-        return redis.StrictRedis.from_url(
-            "redis://redis:6379/0",
-            socket_connect_timeout=1,
-            socket_timeout=1,
-            decode_responses=True,
-        )
-    except Exception:
-        _redis_unavailable_until = time.time() + 30.0
-        return None
+    pid = os.getpid()
+    client = _redis_client_by_pid.get(pid)
+    if client is not None:
+        return client
+    with _redis_client_lock:
+        client = _redis_client_by_pid.get(pid)
+        if client is not None:
+            return client
+        try:
+            import redis
+            pool = redis.ConnectionPool.from_url(
+                "redis://redis:6379/0",
+                max_connections=32,
+                socket_connect_timeout=1,
+                socket_timeout=1,
+                decode_responses=True,
+            )
+            client = redis.StrictRedis(connection_pool=pool)
+            _redis_client_by_pid[pid] = client
+            return client
+        except Exception:
+            _redis_unavailable_until = time.time() + 30.0
+            return None
 
 
 def _read_key(key: str):
@@ -191,7 +207,62 @@ def has_active_take_profit_session(user_id, symbol: str) -> bool:
     return bool(_read_key(_take_profit_key(user_id, symbol)))
 
 
-SCAN_LOCK_DEFAULT_TTL = 55  # Tự động hết hạn sau 55s để không bao giờ bị kẹt vĩnh viễn nếu worker crash
+def get_active_session_symbols(user_id, symbols) -> set:
+    """Lấy tập hợp các mã (UPPER) đang có phiên mua tay, bán tay hoặc chốt lãi chỉ bằng 1 lệnh Redis MGET.
+
+    Giảm từ ~546 kết nối Redis lẻ xuống 1 round-trip duy nhất cho toàn bộ danh sách 90 mã.
+    """
+    global _redis_unavailable_until
+    clean_syms = list(dict.fromkeys(str(s).strip().upper() for s in (symbols or []) if s))
+    if not clean_syms:
+        return set()
+
+    keys = []
+    key_meta = []  # [(sym, is_hand)]
+    for sym in clean_syms:
+        keys.append(_session_key(user_id, sym, "B"))
+        key_meta.append((sym, True))
+        keys.append(_session_key(user_id, sym, "S"))
+        key_meta.append((sym, True))
+        keys.append(_take_profit_key(user_id, sym))
+        key_meta.append((sym, False))
+
+    values = None
+    r = _get_redis()
+    if r is not None:
+        try:
+            values = r.mget(keys)
+        except Exception:
+            _redis_unavailable_until = time.time() + 30.0
+            values = None
+
+    active = set()
+    now = time.time()
+    if values is not None and len(values) == len(keys):
+        for (sym, is_hand), val in zip(key_meta, values):
+            if val is not None:
+                if (not is_hand and bool(val)) or (is_hand and val != STOPPED_SENTINEL):
+                    active.add(sym)
+
+    # Fallback kiểm tra thêm _local_sessions cho trường hợp Redis tạm gián đoạn
+    with _local_lock:
+        for key, (sym, is_hand) in zip(keys, key_meta):
+            if sym in active:
+                continue
+            entry = _local_sessions.get(key)
+            if not entry:
+                continue
+            exp, val = entry
+            if exp <= now:
+                _local_sessions.pop(key, None)
+                continue
+            if (not is_hand and bool(val)) or (is_hand and val and val != STOPPED_SENTINEL):
+                active.add(sym)
+
+    return active
+
+
+SCAN_LOCK_DEFAULT_TTL = 180  # 180s: tự nhả ngay khi pha quét xong (~10-20s), đủ dài để không hết hạn sớm ở giây 55 gây chạy chồng lượt
 
 
 def _scan_lock_key(user_id) -> str:

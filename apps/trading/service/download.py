@@ -5,32 +5,48 @@ from apps.stock.services import DownloadService
 from apps.trading.service.helper import adding_idicator
 import requests
 from requests.adapters import HTTPAdapter
+from http.cookiejar import DefaultCookiePolicy
 import pandas as pd
 from datetime import datetime, timedelta, time as dt_time
 import pytz
+import random
 import threading
 import time
 
 
-def _build_vps_session(pool_size: int = 40) -> requests.Session:
+_VPS_THREAD_LOCAL = threading.local()
+
+
+def _build_vps_session(pool_size: int = 10) -> requests.Session:
     s = requests.Session()
     adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
     s.mount("https://", adapter)
     s.mount("http://", adapter)
+    s.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
     return s
 
 
-_VPS_SESSION = _build_vps_session(40)
+def _get_vps_session() -> requests.Session:
+    """Mỗi thread dùng 1 requests.Session riêng (thread-safe, vẫn giữ keep-alive)."""
+    session = getattr(_VPS_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = _build_vps_session(10)
+        _VPS_THREAD_LOCAL.session = session
+    return session
 
 
 class _StockRawCandleCache:
-    """Cache nhẹ (in-memory, thread-safe) cho nến dài hạn W1 (180s) & D1 (55s).
+    """Cache nhẹ (in-memory, thread-safe) cho nến dài hạn W1 (180..240s) & D1 (45..65s) có jitter chống cache stampede.
     Luôn trả bản `.copy()` để `patch_realtime_data` cập nhật giá khớp mới nhất mà không ảnh hưởng cache gốc.
     Không cache khung intraday (H1/M15/M5/M1) để đảm bảo tín hiệu luôn cập nhật từng phút.
     """
     _TTL_BY_CHART = {
         CandleEnum.W1.value: 180.0,
-        CandleEnum.D1.value: 55.0,
+        CandleEnum.D1.value: 45.0,
+    }
+    _JITTER_BY_CHART = {
+        CandleEnum.W1.value: 60.0,
+        CandleEnum.D1.value: 20.0,
     }
     _MAX_ENTRIES = 600
     _lock = threading.Lock()
@@ -55,6 +71,8 @@ class _StockRawCandleCache:
         ttl = cls._TTL_BY_CHART.get(chart_val)
         if not ttl or df is None or df.empty:
             return
+        jitter = cls._JITTER_BY_CHART.get(chart_val, 0.0)
+        effective_ttl = ttl + (random.uniform(0.0, jitter) if jitter > 0 else 0.0)
         key = (str(symbol or "").strip().upper(), chart_val)
         now = time.time()
         with cls._lock:
@@ -64,7 +82,7 @@ class _StockRawCandleCache:
                     cls._cache.pop(k, None)
                 if len(cls._cache) >= cls._MAX_ENTRIES:
                     cls._cache.clear()
-            cls._cache[key] = (now + ttl, df.copy())
+            cls._cache[key] = (now + effective_ttl, df.copy())
 
     @classmethod
     def clear(cls) -> None:
@@ -131,6 +149,24 @@ class VNIndexManager:
                 if cache_entry:
                     return cache_entry["data"].copy()
                 return None
+
+    @classmethod
+    def prewarm(cls, vnindex_stock, chart_types) -> None:
+        """Tải trước các khung VNINDEX cần dùng 1 lần trước khi mở ThreadPool để tránh 12+ luồng cùng đứng đợi lock."""
+        if not vnindex_stock or not chart_types:
+            return
+        seen = set()
+        for ct in chart_types:
+            if not ct:
+                continue
+            val = ct.value if hasattr(ct, 'value') else str(ct)
+            if str(val).upper() == 'OFF' or val in seen:
+                continue
+            seen.add(val)
+            try:
+                cls.get_data(vnindex_stock, ct)
+            except Exception as e:
+                print(f"Warning: prewarm VNINDEX {val} failed: {e}")
 
     @classmethod
     def clear_cache(cls):
@@ -435,7 +471,7 @@ def download_market_snapshot_bulk(symbols: list, batch_size: int = 50, timeout: 
         batch = clean_symbols[i:i + batch_size]
         url = f"https://bgapidatafeed.vps.com.vn/getliststockdata/{','.join(batch)}"
         try:
-            resp = _VPS_SESSION.get(url, headers=headers, timeout=timeout)
+            resp = _get_vps_session().get(url, headers=headers, timeout=timeout)
             resp.raise_for_status()
             items = resp.json()
             if not isinstance(items, list):
@@ -495,7 +531,7 @@ def download_sales_volume(symbol: str, max_retries: int = 3, timeout_per_request
             if current_timeout <= 0:
                 return None
                 
-            response = _VPS_SESSION.get(url, headers=HEADERS, timeout=current_timeout)
+            response = _get_vps_session().get(url, headers=HEADERS, timeout=current_timeout)
             response.raise_for_status()
             data_sales_volume = response.json()
             

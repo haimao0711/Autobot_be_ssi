@@ -14,23 +14,38 @@ from .enums import (DataParamsTimeEnums, DayOfWeekEnum, DownloadCoefficientExist
                     SecondTimeEnums)
 from django.db.models import OuterRef, Subquery, F
 from datetime import datetime
+from http.cookiejar import DefaultCookiePolicy
 import pytz
 import concurrent.futures
+import threading
 import requests
 from requests.adapters import HTTPAdapter
 import pandas as pd
 import time
 
 
-def _build_pooled_session(pool_size: int = 40) -> requests.Session:
+_HTTP_THREAD_LOCAL = threading.local()
+# Giới hạn số request W1 (3000 ngày D1) gọi song song tới VNDirect để tránh burst bị WAF F5 bóp băng thông/timeout
+_W1_DOWNLOAD_SEMAPHORE = threading.Semaphore(6)
+
+
+def _build_pooled_session(pool_size: int = 10) -> requests.Session:
     s = requests.Session()
     adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
     s.mount("https://", adapter)
     s.mount("http://", adapter)
+    # Không lưu/chia sẻ cookie WAF F5 (Set-Cookie: TS017f7c88=...) giữa các request/luồng
+    s.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
     return s
 
 
-_HTTP_SESSION = _build_pooled_session(40)
+def _get_http_session() -> requests.Session:
+    """Mỗi thread dùng 1 requests.Session riêng (thread-safe, vẫn tái sử dụng keep-alive)."""
+    session = getattr(_HTTP_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = _build_pooled_session(10)
+        _HTTP_THREAD_LOCAL.session = session
+    return session
 
 
 class DownloadService:
@@ -166,7 +181,6 @@ class DownloadService:
         }
 
         current_timestamp = datetime.now().timestamp()
-        start_time = time.time()
         max_total_time = 20  # 20s: đủ cho fetch ~3000 ngày D1 (~2050 nến) qua mạng bình thường
 
         # Lấy khoảng thời gian cần tải (vẫn dùng hàm này từ DownloadService)
@@ -181,101 +195,117 @@ class DownloadService:
             "from": int(current_timestamp - time_to_download),
             "to": int(current_timestamp),
         }
-        
-        for attempt in range(max_retries):
-            # Kiểm tra tổng thời gian đã chạy
-            elapsed_time = time.time() - start_time
-            if elapsed_time >= max_total_time:
-                return pd.DataFrame()
-                
-            try:
-                remaining_time = max_total_time - elapsed_time
-                current_timeout = min(timeout_per_request, remaining_time)
-                
-                if current_timeout <= 0:
-                    return pd.DataFrame()
-                    
-                res = _HTTP_SESSION.get(API_VNDIRECT, params=params, headers=HEADERS, timeout=current_timeout)
 
-                if res.status_code == 200:
-                    try:
-                        json_data = res.json()
-                        json_data.pop('s', None)
+        last_error = "unknown"
+        with _W1_DOWNLOAD_SEMAPHORE:
+            start_time = time.time()
+            http_session = _get_http_session()
+            for attempt in range(max_retries):
+                # Kiểm tra tổng thời gian đã chạy
+                elapsed_time = time.time() - start_time
+                if elapsed_time >= max_total_time:
+                    last_error = f"exceeded max_total_time ({max_total_time}s)"
+                    break
 
-                        # Tạo DataFrame ban đầu, đảm bảo chuyển đổi đúng timestamp (giờ địa phương)
-                        df = pd.DataFrame({
-                            'time': pd.to_datetime(json_data['t'], unit='s', utc=True).tz_convert('Asia/Ho_Chi_Minh').tz_localize(None),
-                            'open': json_data['o'],
-                            'high': json_data['h'],
-                            'low': json_data['l'],
-                            'close': json_data['c'],
-                            'volume': json_data['v'],
-                        })
+                try:
+                    remaining_time = max_total_time - elapsed_time
+                    current_timeout = min(timeout_per_request, remaining_time)
 
-                        # Đặt time làm index để gộp theo tuần
-                        df.set_index('time', inplace=True)
+                    if current_timeout <= 0:
+                        last_error = "timeout budget exhausted"
+                        break
 
-                        # ── Loại bỏ dữ liệu cuối tuần (Thứ 7=5, CN=6) nếu có ──
-                        # Một số trường hợp API trả về candle stub cho Sat/Sun,
-                        # làm lệch close của tuần hiện tại.
-                        df = df[df.index.dayofweek < 5]
+                    res = http_session.get(API_VNDIRECT, params=params, headers=HEADERS, timeout=current_timeout)
 
-                        # Tính Thứ 2 đầu tuần (W-SUN period bắt đầu từ Thứ 2 và kết thúc vào Chủ Nhật)
-                        # Đảm bảo Monday belongs to Monday, Sunday belongs to Previous Monday
-                        df['week_start'] = df.index.to_period('W-SUN').start_time
-                        
-                        # Gộp theo tuần và aggregate
-                        weekly_df = df.groupby('week_start').agg({
-                            'open': 'first',
-                            'high': 'max',
-                            'low': 'min',
-                            'close': 'last',
-                            'volume': 'sum'
-                        })
+                    if res.status_code == 200:
+                        try:
+                            json_data = res.json()
+                            status_val = json_data.get('s')
+                            if status_val != 'ok' or not isinstance(json_data.get('t'), list) or len(json_data['t']) == 0:
+                                last_error = f"invalid payload s={status_val}"
+                                if attempt < max_retries - 1:
+                                    time.sleep(1)
+                                    continue
+                                break
+                            json_data.pop('s', None)
 
-                        # Sắp xếp và loại bỏ trùng lặp
-                        weekly_df = weekly_df.sort_index()
-                        weekly_df = weekly_df[~weekly_df.index.duplicated(keep='last')]
+                            # Tạo DataFrame ban đầu, đảm bảo chuyển đổi đúng timestamp (giờ địa phương)
+                            df = pd.DataFrame({
+                                'time': pd.to_datetime(json_data['t'], unit='s', utc=True).tz_convert('Asia/Ho_Chi_Minh').tz_localize(None),
+                                'open': json_data['o'],
+                                'high': json_data['h'],
+                                'low': json_data['l'],
+                                'close': json_data['c'],
+                                'volume': json_data['v'],
+                            })
 
-                        # Reset index và chuyển time về timestamp giây theo đúng timezone
-                        weekly_df = weekly_df.reset_index()
-                        weekly_df.rename(columns={'week_start': 'time'}, inplace=True)
-                        weekly_df['time'] = weekly_df['time'].dt.tz_localize('Asia/Ho_Chi_Minh').astype('int64') // 10**9
+                            # Đặt time làm index để gộp theo tuần
+                            df.set_index('time', inplace=True)
 
-                        # Đổi tên cột giống format cũ
-                        weekly_df.rename(columns={
-                            'time': 'time',
-                            'open': 'open',
-                            'high': 'high',
-                            'low': 'low',
-                            'close': 'close',
-                            'volume': 'volume'
-                        }, inplace=True)
+                            # ── Loại bỏ dữ liệu cuối tuần (Thứ 7=5, CN=6) nếu có ──
+                            # Một số trường hợp API trả về candle stub cho Sat/Sun,
+                            # làm lệch close của tuần hiện tại.
+                            df = df[df.index.dayofweek < 5]
 
-                        # Thêm id stock
-                        weekly_df['id'] = stock.id
+                            # Tính Thứ 2 đầu tuần (W-SUN period bắt đầu từ Thứ 2 và kết thúc vào Chủ Nhật)
+                            # Đảm bảo Monday belongs to Monday, Sunday belongs to Previous Monday
+                            df['week_start'] = df.index.to_period('W-SUN').start_time
 
-                        return weekly_df
+                            # Gộp theo tuần và aggregate
+                            weekly_df = df.groupby('week_start').agg({
+                                'open': 'first',
+                                'high': 'max',
+                                'low': 'min',
+                                'close': 'last',
+                                'volume': 'sum'
+                            })
 
-                    except Exception as e:
+                            # Sắp xếp và loại bỏ trùng lặp
+                            weekly_df = weekly_df.sort_index()
+                            weekly_df = weekly_df[~weekly_df.index.duplicated(keep='last')]
+
+                            # Reset index và chuyển time về timestamp giây theo đúng timezone
+                            weekly_df = weekly_df.reset_index()
+                            weekly_df.rename(columns={'week_start': 'time'}, inplace=True)
+                            weekly_df['time'] = weekly_df['time'].dt.tz_localize('Asia/Ho_Chi_Minh').astype('int64') // 10**9
+
+                            # Đổi tên cột giống format cũ
+                            weekly_df.rename(columns={
+                                'time': 'time',
+                                'open': 'open',
+                                'high': 'high',
+                                'low': 'low',
+                                'close': 'close',
+                                'volume': 'volume'
+                            }, inplace=True)
+
+                            # Thêm id stock
+                            weekly_df['id'] = stock.id
+
+                            return weekly_df
+
+                        except Exception as e:
+                            last_error = f"parse_error: {type(e).__name__}: {e}"
+                            if attempt < max_retries - 1:
+                                time.sleep(1)
+                                continue
+                            break
+
+                    else:
+                        last_error = f"HTTP {res.status_code}"
                         if attempt < max_retries - 1:
                             time.sleep(1)
                             continue
-                        return pd.DataFrame()
+                        break
 
-                else:
+                except requests.exceptions.RequestException as e:
+                    last_error = f"{type(e).__name__}: {e}"
                     if attempt < max_retries - 1:
                         time.sleep(1)
                         continue
-                    return pd.DataFrame()
+                    break
 
-            except requests.exceptions.RequestException as e:
-                if attempt < max_retries - 1:
-                    time.sleep(1)
-                    continue
-                return pd.DataFrame()
-        
-        print(f"❌ Failed to download weekly {stock.symbol} after {max_retries} attempts in {time.time() - start_time:.2f}s")
+            print(f"❌ Failed to download weekly {stock.symbol} after {max_retries} attempts in {time.time() - start_time:.2f}s (reason: {last_error})")
         return pd.DataFrame()
 
 
@@ -374,16 +404,11 @@ class DownloadService:
         return data_download
 
     @staticmethod
-    def download_data_single(stock, chart_type, download_status, max_retries: int = 3, timeout_per_request: int = 3):
+    def download_data_single(stock, chart_type, download_status, max_retries: int = 3, timeout_per_request: int = None):
         """
-        Download data single với retry mechanism và timeout tổng cộng không quá 10s
-        
-        Args:
-            stock: Stock object
-            chart_type: Loại chart (M1, M5, M15, H1, D1, W1)
-            download_status: Trạng thái download
-            max_retries: Số lần thử lại (default: 3)
-            timeout_per_request: Timeout cho mỗi request (default: 3s)
+        Download data single với retry mechanism:
+        - W1: dùng timeout_per_request mặc định 10s (tổng <= 20s) vì tải ~3000 ngày D1.
+        - D1/H1/M15/M5/M1: dùng timeout_per_request mặc định 4s (tổng <= 12s).
         """
         from datetime import datetime
         import json
@@ -397,126 +422,128 @@ class DownloadService:
          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
         }
 
+        if chart_type == CandleEnum.W1:
+            w1_timeout = timeout_per_request if timeout_per_request is not None else 10
+            res_week = DownloadService.download_data_weekly(stock, download_status, max_retries, w1_timeout)
+            return res_week
+
+        req_timeout = timeout_per_request if timeout_per_request is not None else 4
         current_timestamp = datetime.now().timestamp()
         start_time = time.time()
-        max_total_time = 10  # Tổng thời gian tối đa 10s
+        max_total_time = 12  # Tổng thời gian tối đa 12s
 
-        # print('check chart_type: ', chart_type)
-        # print('check download_status: ', download_status)
-        if chart_type == CandleEnum.W1:
-            res_week = DownloadService.download_data_weekly(stock, download_status, max_retries, timeout_per_request)
-            return res_week
-        else:
-            time_to_download, resolution = DownloadService._convert_chart_type_to_data(
-                chart_type=chart_type, download_status=download_status)
+        time_to_download, resolution = DownloadService._convert_chart_type_to_data(
+            chart_type=chart_type, download_status=download_status)
 
-            params = {
-                "resolution": resolution,
-                "symbol": stock.symbol,
-                "from": int((current_timestamp - time_to_download)),
-                "to": int(current_timestamp),
-            }
-            
-            for attempt in range(max_retries):
-                # Kiểm tra tổng thời gian đã chạy
-                elapsed_time = time.time() - start_time
-                if elapsed_time >= max_total_time:
-                    return pd.DataFrame()
-                    
-                try:
-                    remaining_time = max_total_time - elapsed_time
-                    current_timeout = min(timeout_per_request, remaining_time)
-                    
-                    if current_timeout <= 0:
-                        return pd.DataFrame()
-                        
-                    res = _HTTP_SESSION.get(API_VNDIRECT, params=params, headers=HEADERS, timeout=current_timeout)
+        params = {
+            "resolution": resolution,
+            "symbol": stock.symbol,
+            "from": int((current_timestamp - time_to_download)),
+            "to": int(current_timestamp),
+        }
 
-                    if res.status_code == 200:
-                        try:
-                            data = res.content
-                            decoded_data = data.decode('utf-8')
-                            
-                            # Kiểm tra response rỗng
-                            if not decoded_data.strip():
-                                if attempt < max_retries - 1:
-                                    time.sleep(1)
-                                    continue
-                                return pd.DataFrame()
-                            
-                            # Kiểm tra response có phải JSON hợp lệ không (basic check)
-                            stripped_data = decoded_data.strip()
-                            if not (stripped_data.startswith('{') or stripped_data.startswith('[')):
-                                if attempt < max_retries - 1:
-                                    time.sleep(1)
-                                    continue
-                                return pd.DataFrame()
-                            
-                            # Parse JSON
-                            json_data = json.loads(decoded_data)
-                            
-                            # Kiểm tra key 's' có tồn tại không
-                            if 's' not in json_data:
-                                if attempt < max_retries - 1:
-                                    time.sleep(1)
-                                    continue
-                                return pd.DataFrame()
-                            
-                            json_data.pop('s')
+        http_session = _get_http_session()
+        last_error = "unknown"
+        for attempt in range(max_retries):
+            # Kiểm tra tổng thời gian đã chạy
+            elapsed_time = time.time() - start_time
+            if elapsed_time >= max_total_time:
+                last_error = f"exceeded max_total_time ({max_total_time}s)"
+                break
 
-                            key_mapping = {'t': 'time', 'c': 'close',
-                                        'o': 'open', 'l': 'low', 'h': 'high', 'v': 'volume'}
+            try:
+                remaining_time = max_total_time - elapsed_time
+                current_timeout = min(req_timeout, remaining_time)
 
-                            # Kiểm tra key 't' có tồn tại và là list không
-                            if 't' not in json_data or not isinstance(json_data['t'], list):
-                                if attempt < max_retries - 1:
-                                    time.sleep(1)
-                                    continue
-                                return pd.DataFrame()
+                if current_timeout <= 0:
+                    last_error = "timeout budget exhausted"
+                    break
 
-                            n_rows = len(json_data['t'])
-                            if n_rows == 0:
-                                return pd.DataFrame()
+                res = http_session.get(API_VNDIRECT, params=params, headers=HEADERS, timeout=current_timeout)
 
-                            df_cols = {
-                                key_mapping.get(key, key): value
-                                for key, value in json_data.items()
-                                if isinstance(value, list) and len(value) == n_rows
-                            }
-                            df_out = pd.DataFrame(df_cols)
-                            df_out['id'] = stock.id
-                            return df_out
+                if res.status_code == 200:
+                    try:
+                        data = res.content
+                        decoded_data = data.decode('utf-8')
 
-                        except json.JSONDecodeError as e:
+                        # Kiểm tra response rỗng
+                        if not decoded_data.strip():
+                            last_error = "empty body"
                             if attempt < max_retries - 1:
                                 time.sleep(1)
                                 continue
-                            return pd.DataFrame()
-                        except KeyError as e:
-                            if attempt < max_retries - 1:
-                                time.sleep(1)
-                                continue
-                            return pd.DataFrame()
-                        except (ValueError, TypeError) as e:
-                            if attempt < max_retries - 1:
-                                time.sleep(1)
-                                continue
-                            return pd.DataFrame()
+                            break
 
-                    else:
+                        # Kiểm tra response có phải JSON hợp lệ không (basic check)
+                        stripped_data = decoded_data.strip()
+                        if not (stripped_data.startswith('{') or stripped_data.startswith('[')):
+                            last_error = f"non-json body: {stripped_data[:80]}"
+                            if attempt < max_retries - 1:
+                                time.sleep(1)
+                                continue
+                            break
+
+                        # Parse JSON
+                        json_data = json.loads(decoded_data)
+
+                        # Kiểm tra key 's' có tồn tại không
+                        if 's' not in json_data:
+                            last_error = "missing key 's'"
+                            if attempt < max_retries - 1:
+                                time.sleep(1)
+                                continue
+                            break
+
+                        status_val = json_data.pop('s')
+
+                        key_mapping = {'t': 'time', 'c': 'close',
+                                    'o': 'open', 'l': 'low', 'h': 'high', 'v': 'volume'}
+
+                        # Kiểm tra key 't' có tồn tại và là list không
+                        if 't' not in json_data or not isinstance(json_data['t'], list):
+                            last_error = f"missing 't' (s={status_val})"
+                            if attempt < max_retries - 1:
+                                time.sleep(1)
+                                continue
+                            break
+
+                        n_rows = len(json_data['t'])
+                        if n_rows == 0:
+                            last_error = f"0 rows (s={status_val})"
+                            break
+
+                        df_cols = {
+                            key_mapping.get(key, key): value
+                            for key, value in json_data.items()
+                            if isinstance(value, list) and len(value) == n_rows
+                        }
+                        df_out = pd.DataFrame(df_cols)
+                        df_out['id'] = stock.id
+                        return df_out
+
+                    except (json.JSONDecodeError, KeyError, ValueError, TypeError) as e:
+                        last_error = f"{type(e).__name__}: {e}"
                         if attempt < max_retries - 1:
                             time.sleep(1)
                             continue
-                        return pd.DataFrame()
+                        break
 
-                except requests.exceptions.RequestException as e:
+                else:
+                    last_error = f"HTTP {res.status_code}"
                     if attempt < max_retries - 1:
                         time.sleep(1)
                         continue
-                    return pd.DataFrame()
-            
-            print(f"❌ Failed to download {stock.symbol} {chart_type} after {max_retries} attempts in {time.time() - start_time:.2f}s")
-            return pd.DataFrame()
+                    break
+
+            except requests.exceptions.RequestException as e:
+                last_error = f"{type(e).__name__}: {e}"
+                if attempt < max_retries - 1:
+                    time.sleep(1)
+                    continue
+                break
+
+        print(f"❌ Failed to download {stock.symbol} {chart_type} after {max_retries} attempts in {time.time() - start_time:.2f}s (reason: {last_error})")
+        return pd.DataFrame()
     
     @staticmethod
     def get_stock_info(stock_code, asp_net_session): 
@@ -529,7 +556,7 @@ class DownloadService:
         params = {"q": f"code:{stock_code}"}
 
         try:
-            response = _HTTP_SESSION.get(api_url, headers=headers, params=params, timeout=3)
+            response = _get_http_session().get(api_url, headers=headers, params=params, timeout=3)
             if response.status_code != 200:
                 print(f"API trả về lỗi với mã trạng thái: {response.status_code}")
                 print("Header phản hồi:", response.headers)

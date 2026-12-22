@@ -17,7 +17,7 @@ from apps.stock.models import StockM1, StockD1, StockM5, StockM15, StockH1
 
 from apps.trading.enum.enums import ChartType
 from apps.trading.service.constants import VALID_TIME_REQUEST_BUY, VALID_TIME_REQUEST_SELL
-from apps.trading.service.download import download_data, download_sales_volume, download_market_snapshot_bulk
+from apps.trading.service.download import download_data, download_sales_volume, download_market_snapshot_bulk, VNIndexManager
 from apps.trading.service.helper import (render_message, round_to_nearest_hundred, should_sell_take_profit, should_take_profit_bolinger, is_valid_time_to_buy, is_valid_time_to_sell,
                                          send_telegram_message, send_telegram_message_batch, should_buy, should_buy_following, should_buy_trading, should_sell, should_sell_trading)
 from apps.trading.service.utils import round_up_to_unit, round_to_unit, revert_status_request_trade, get_percent_in_de, calculate_ladder_prices
@@ -25,6 +25,7 @@ from apps.trading.service.hand_trade_state import (
     acquire_trading_scan_lock,
     attach_hand_trade_session,
     clear_take_profit_session,
+    get_active_session_symbols,
     has_active_hand_trade_session,
     has_active_take_profit_session,
     is_hand_trade_session_active,
@@ -2713,7 +2714,17 @@ def process_trading(
                 match_price_override=bulk_match_price,
                 raw_cache=stock_raw_cache,
             )
-             # Tải dữ liệu lần 2 (Conditional)
+            # Kiểm tra dữ liệu lần 1 ngay để tránh tải thừa candle_second / sales_data khi đã fail
+            if stock_data_following is None or stock_data_following.empty:
+                logger.info(f'❌ Download following_data cho {symbol} không thành công hoặc dữ liệu trống!')
+                message_download = f'⚠️ Download following to buy symbol {symbol} failed or empty. Skipping!'
+                send_message_telegram(user, MessageTypeEnum.OVERALL, message_download)  
+                return
+            if stock_data_trading is None or stock_data_trading.empty:
+                logger.info(f'❌ Download trading_data cho {symbol} không thành công hoặc dữ liệu trống!')
+                return
+
+            # Tải dữ liệu lần 2 (Conditional)
             vnindex_data_trading_second, vnindex_data_following_second, stock_data_trading_second, stock_data_following_second = None, None, None, None
             if getattr(getattr(trading_config, 'candle_second', None), 'candle', 'OFF') != 'OFF' or getattr(getattr(following_config, 'candle_second', None), 'candle', 'OFF') != 'OFF':
                 vnindex_data_trading_second, vnindex_data_following_second, stock_data_trading_second, stock_data_following_second = download_data(
@@ -2729,16 +2740,6 @@ def process_trading(
                 logger.info(f'❌ Download sales_data cho {symbol} không thành công sau 3 lần thử!')
                 message_download = f'⚠️ Download sales_data to buy symbol {symbol} failed after 3 attempts. Skipping!'
                 send_message_telegram(user, MessageTypeEnum.OVERALL, message_download)  
-                return
-            elif stock_data_following is None or stock_data_following.empty:
-                logger.info(f'❌ Download following_data cho {symbol} không thành công hoặc dữ liệu trống!')
-                message_download = f'⚠️ Download following to buy symbol {symbol} failed or empty. Skipping!'
-                send_message_telegram(user, MessageTypeEnum.OVERALL, message_download)  
-                return
-            
-            # Kiểm tra dữ liệu trading cơ bản
-            if stock_data_trading is None or stock_data_trading.empty:
-                logger.info(f'❌ Download trading_data cho {symbol} không thành công hoặc dữ liệu trống!')
                 return
             def safe_int(val):
                 try:
@@ -4161,15 +4162,27 @@ def trading_configurations(
             # Đóng connections của thread hiện tại
             connection.close()
 
-    # Tăng max_workers lên 20 (đã loại bỏ 540 HTTP SSI & 180+ HTTP VPS lẻ nên rất nhẹ RAM/DB)
-    max_pool_workers = min(20, max(1, total_configs))
+    # Tải trước cache VNINDEX 1 lần cho các khung cần thiết để tránh 12 thread cùng đứng chờ VNIndexManager._lock
+    vnindex_charts_needed = []
+    for cfg in prepared_configs:
+        vnindex_charts_needed.append(cfg["following_chart_type"])
+        vnindex_charts_needed.append(cfg["trading_chart_type"])
+        t_cfg = cfg["trading_config"]
+        f_cfg = cfg["following_config"]
+        if getattr(getattr(t_cfg, 'candle_second', None), 'candle', 'OFF') != 'OFF' or getattr(getattr(f_cfg, 'candle_second', None), 'candle', 'OFF') != 'OFF':
+            vnindex_charts_needed.append(cfg["following_chart_type_second"])
+            vnindex_charts_needed.append(cfg["trading_chart_type_second"])
+    VNIndexManager.prewarm(vnindex_stock, vnindex_charts_needed)
+
+    # Giữ max_workers ở mức 12 (kết hợp semaphore W1=6) để vừa quét 90 mã < 15s vừa tránh burst quá mạnh vào WAF VNDirect
+    max_pool_workers = min(12, max(1, total_configs))
     try:
         with ThreadPoolExecutor(max_workers=max_pool_workers) as executor:
             futures = []
             for config in prepared_configs:
                 try:
-                    # Giảm giãn cách submit xuống 0.01s (~0.9s cho 90 mã thay vì 9s như trước)
-                    time.sleep(0.01)
+                    # Giãn cách submit nhẹ 0.02s (~1.8s cho 90 mã) giúp trải đều tải tới VNDirect
+                    time.sleep(0.02)
                     futures.append(executor.submit(worker, config))
                 except RuntimeError as e:
                     logger.info(f"Cannot submit new task: {e}")
@@ -4191,8 +4204,8 @@ def trading_configurations(
 def trading(user: User, vps_account: Account, symbol: str) -> None:
     logger.info('Job trading is running...')
 
-    # Khóa chống chồng lượt quét theo user_id (TTL 55s, tự nhả ngay khi pha quét 90 mã xong trong ~10-20s)
-    scan_lock_token = acquire_trading_scan_lock(user.id, ttl_seconds=55)
+    # Khóa chống chồng lượt quét theo user_id (TTL 180s, tự nhả ngay khi pha quét 90 mã xong trong ~10-20s)
+    scan_lock_token = acquire_trading_scan_lock(user.id)
     if not scan_lock_token:
         logger.warning(f"⚠️ [{user.username}] Lượt quét trước chưa hoàn tất, bỏ qua lượt chạy mới để tránh chồng chéo!")
         return
@@ -4209,34 +4222,37 @@ def trading(user: User, vps_account: Account, symbol: str) -> None:
         # Lấy ds symbol đang trading
         request_url = api.TRADING_URL
 
-        def _is_config_active_or_hand(config):
+        # Kiểm tra toàn bộ phiên mua/bán tay & chốt lãi trong 1 lệnh Redis MGET duy nhất (thay vì ~546 kết nối lẻ)
+        all_config_symbols = [
+            cfg["stock"].name
+            for cfg in user_configurations
+            if cfg.get("stock") and cfg["stock"].name
+        ]
+        active_redis_symbols = get_active_session_symbols(user.id, all_config_symbols)
+
+        configurations_is_trading = []
+        configurations_handle_trading = []
+        for config in user_configurations:
             trading_cfg = config.get("trading_config")
             overview_cfg = config.get("overview_config")
             stock_obj = config.get("stock")
-            stock_sym = stock_obj.name if stock_obj else ""
-            if trading_cfg and trading_cfg.is_trading is True:
-                return True
-            if overview_cfg and (overview_cfg.is_buy_hand or overview_cfg.is_sell_hand):
-                return True
-            if stock_sym and (has_active_hand_trade_session(user.id, stock_sym) or has_active_take_profit_session(user.id, stock_sym)):
-                return True
-            return False
+            stock_sym = str(stock_obj.name).strip().upper() if (stock_obj and stock_obj.name) else ""
+            is_active = bool(
+                (trading_cfg and trading_cfg.is_trading is True)
+                or (overview_cfg and (overview_cfg.is_buy_hand or overview_cfg.is_sell_hand))
+                or (stock_sym and stock_sym in active_redis_symbols)
+            )
+            if is_active:
+                configurations_is_trading.append(config)
+            elif trading_cfg:
+                configurations_handle_trading.append(config)
 
-        configurations_is_trading = [
-            config for config in user_configurations
-            if _is_config_active_or_hand(config)
-        ]
         list_symbol_is_trading = list(dict.fromkeys(
             config["stock"].name
             for config in configurations_is_trading
             if config.get("stock")
         ))
         logger.info(f'List symbol_is_trading của user {user.username}: {list_symbol_is_trading}  ')
-        configurations_handle_trading = [
-            config for config in user_configurations
-            if (trading_config := config.get("trading_config"))
-            and not _is_config_active_or_hand(config)
-        ]
 
         # 0. Kiểm tra Session 1 lần duy nhất cho toàn bộ lượt chạy (lấy sẵn total_market_value & cash_available)
         is_valid_session, session_result = validate_session(account_name, account_num, request_url, session_id, '')

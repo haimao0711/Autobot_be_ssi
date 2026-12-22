@@ -1000,21 +1000,22 @@ class HandTradeStateTest(TestCase):
             dl_mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(dl_mod)
 
-        # 1. Test download_market_snapshot_bulk
+        # 1. Test download_market_snapshot_bulk (dùng thread-local _get_vps_session)
         mock_resp = MagicMock()
         mock_resp.raise_for_status.return_value = None
         mock_resp.json.return_value = [
             {"sym": "VNM", "lastPrice": 52.3, "fBVol": "84030", "fSVolume": "74130", "c": 55.4, "f": 48.2},
             {"sym": "PDR", "lastPrice": 0, "fBVol": "0", "fSVolume": "190", "c": 11.0, "f": 9.58},
         ]
-        with patch.object(dl_mod._VPS_SESSION, "get", return_value=mock_resp) as mock_get:
+        vps_sess = dl_mod._get_vps_session()
+        with patch.object(vps_sess, "get", return_value=mock_resp) as mock_get:
             snap = dl_mod.download_market_snapshot_bulk(["VNM", "PDR", "VNM"], batch_size=50)
             self.assertEqual(mock_get.call_count, 1)
             self.assertAlmostEqual(snap["VNM"]["matchPrice"], 52.3)
             self.assertEqual(snap["VNM"]["buyForeignQtty"], "84030")
             self.assertIsNone(snap["PDR"]["matchPrice"])
 
-        # 2. Test _StockRawCandleCache: cache D1/W1 (trả copy độc lập), KHÔNG cache H1/M5
+        # 2. Test _StockRawCandleCache: cache D1/W1 (trả copy độc lập, có jitter), KHÔNG cache H1/M5
         dl_mod._StockRawCandleCache.clear()
         df_d1 = pd.DataFrame([{"time": 1796601600, "open": 50.0, "high": 51.0, "low": 49.0, "close": 50.5, "volume": 1000}])
         dl_mod._StockRawCandleCache.set("VNM", CandleEnum.D1.value, df_d1)
@@ -1027,3 +1028,81 @@ class HandTradeStateTest(TestCase):
         self.assertAlmostEqual(float(dl_mod._StockRawCandleCache.get("VNM", CandleEnum.D1.value).at[0, "close"]), 50.5)
         # Intraday H1 không được cache
         self.assertIsNone(dl_mod._StockRawCandleCache.get("VNM", CandleEnum.H1.value))
+
+        # 3. Test VNIndexManager.prewarm deduplicate & bỏ qua OFF
+        vn_calls = []
+        with patch.object(dl_mod.VNIndexManager, "get_data", side_effect=lambda s, c: vn_calls.append(c)):
+            dl_mod.VNIndexManager.prewarm(
+                SimpleNamespace(symbol="VNINDEX"),
+                [CandleEnum.W1, CandleEnum.H1, CandleEnum.W1, "OFF", None, CandleEnum.M5],
+            )
+        self.assertEqual(vn_calls, [CandleEnum.W1, CandleEnum.H1, CandleEnum.M5])
+
+    def test_get_active_session_symbols_batch_and_scan_lock_ttl(self):
+        # TTL mặc định phải >= 180s để không tự hết hạn ở giây 55 gây chồng lượt
+        self.assertGreaterEqual(self.state.SCAN_LOCK_DEFAULT_TTL, 180)
+
+        # Kiểm tra batch lấy các mã đang có phiên mua/bán tay hoặc chốt lãi
+        self.state.start_hand_trade_session(7, "HSG", "B")
+        self.state.start_hand_trade_session(7, "CII", "S")
+        self.state.stop_hand_trade_session(7, "CII", "S")
+        self.state.start_take_profit_session(7, "VCI")
+
+        active = self.state.get_active_session_symbols(7, ["hsg", "CII", "VCI", "HAG"])
+        self.assertEqual(active, {"HSG", "VCI"})
+
+    def test_download_data_single_w1_uses_10s_timeout_and_thread_local_session(self):
+        import importlib.util
+        import os
+        import sys
+        import threading
+        import types
+        from apps.configuration.candle.enums import CandleEnum
+        from apps.stock import enums as stock_enums
+
+        module_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "..", "apps", "stock", "services.py")
+        )
+        stub_pkg = types.ModuleType("apps.stock")
+        stub_pkg.__path__ = [os.path.dirname(module_path)]
+        stub_serializers = types.ModuleType("apps.stock.serializers")
+        stub_serializers.StockSerializer = object
+        stub_models = types.ModuleType("apps.stock.models")
+        for attr in ("Stock", "StockW1", "StockD1", "StockH1", "StockM15", "StockM5", "StockM1"):
+            setattr(stub_models, attr, object)
+        stub_trading_enums = types.ModuleType("apps.trading.enum.enums")
+        stub_trading_enums.ChartType = object
+
+        stubs = {
+            "apps.stock": stub_pkg,
+            "apps.stock.serializers": stub_serializers,
+            "apps.stock.models": stub_models,
+            "apps.stock.enums": stock_enums,
+            "apps.trading.enum.enums": stub_trading_enums,
+        }
+        with patch.dict(sys.modules, stubs):
+            spec = importlib.util.spec_from_file_location("apps.stock.services", module_path)
+            stock_services = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(stock_services)
+
+        # 1. Mỗi thread phải có session riêng và từ chối lưu cookie WAF
+        sessions = []
+        def _collect():
+            sessions.append(stock_services._get_http_session())
+
+        t1 = threading.Thread(target=_collect)
+        t2 = threading.Thread(target=_collect)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        self.assertEqual(len(sessions), 2)
+        self.assertIsNot(sessions[0], sessions[1])
+        self.assertEqual(tuple(sessions[0].cookies._policy.allowed_domains()), ())
+
+        # 2. download_data_single(W1) phải truyền timeout_per_request=10 (không ghi đè thành 3s)
+        dummy_stock = SimpleNamespace(id=1, symbol="HSG")
+        with patch.object(stock_services.DownloadService, "download_data_weekly", return_value="OK") as mock_w1:
+            res = stock_services.DownloadService.download_data_single(dummy_stock, CandleEnum.W1, 0)
+            self.assertEqual(res, "OK")
+            mock_w1.assert_called_once_with(dummy_stock, 0, 3, 10)
