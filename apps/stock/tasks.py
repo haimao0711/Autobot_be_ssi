@@ -70,19 +70,38 @@ def download_stock_data_m5_task(self):
 @shared_task(bind=True, max_retries=3, default_retry_delay=60)
 def download_stock_data_m1_task(self):
     """
-    Celery task để download dữ liệu stock M1 (1 phút)
-    Chạy mỗi phút từ 9:00-15:00
+    Celery task để cập nhật giá M1 (dùng VPS bulk ~0.3s, có khóa chống chồng lượt giữa 2 worker).
+    Chạy mỗi phút từ 9:00-15:00.
     """
+    lock_key = "stock:m1_sync_lock"
+    lock_acquired = False
+    redis_client = None
     try:
         close_old_connections()
-        logger.info('Celery job download M1 is running...')
+        try:
+            from apps.trading.service.hand_trade_state import _get_redis
+            redis_client = _get_redis()
+            if redis_client is not None:
+                lock_acquired = bool(redis_client.set(lock_key, "1", nx=True, ex=50))
+                if not lock_acquired:
+                    logger.info('⏭️ Bỏ qua download_stock_data_m1_task vì lượt M1 trước chưa hoàn tất.')
+                    return None
+        except Exception as lock_err:
+            logger.warning(f'Không thể lấy Redis lock cho M1 task: {lock_err}')
+
+        logger.info('Celery job download M1 is running (VPS bulk)...')
         result = StockService.download_and_imported_data_to_datbase_chart_m1()
-        logger.info('Celery job download M1 completed successfully')
+        logger.info(f'Celery job download M1 completed successfully ({result} records)')
         return result
     except Exception as exc:
         logger.error(f'Error in download_stock_data_m1_task: {exc}')
         raise self.retry(exc=exc)
     finally:
+        if lock_acquired and redis_client is not None:
+            try:
+                redis_client.delete(lock_key)
+            except Exception:
+                pass
         close_old_connections()
 
 @shared_task(bind=True, max_retries=3, default_retry_delay=60)

@@ -1107,17 +1107,78 @@ class HandTradeStateTest(TestCase):
             self.assertEqual(res, "OK")
             mock_w1.assert_called_once_with(dummy_stock, 0, 3, 10)
 
-        # 3. download_data phải tái sử dụng _get_http_session() thay vì requests.get trần
+        # 3. download_data phải tái sử dụng _get_http_session() với tuple (connect_timeout, read_timeout)
+        stock_services._reset_vndirect_circuit_breaker()
         mock_http_resp = MagicMock()
         mock_http_resp.status_code = 200
         mock_http_resp.content = b'{"s":"ok","t":[1797908000],"o":[10.0],"h":[10.5],"l":[9.9],"c":[10.2],"v":[1000]}'
+        mock_http_resp.json.side_effect = lambda: {"s": "ok", "t": [1797908000], "o": [10.0], "h": [10.5], "l": [9.9], "c": [10.2], "v": [1000]}
         sess = stock_services._get_http_session()
         with patch.object(sess, "get", return_value=mock_http_resp) as mock_sess_get:
             rows = stock_services.DownloadService.download_data([dummy_stock], CandleEnum.M1, 1)
             self.assertEqual(mock_sess_get.call_count, 1)
-            self.assertEqual(mock_sess_get.call_args.kwargs.get("timeout"), 5)
+            self.assertEqual(mock_sess_get.call_args.kwargs.get("timeout"), (3.0, 5.0))
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["close"], 10.2)
+
+        # 4. Khi VNDirect bị ConnectTimeout -> fallback ngay sang VPS histdatafeed và bật Circuit Breaker 90s
+        import requests as _req
+        stock_services._reset_vndirect_circuit_breaker()
+        called_urls = []
+
+        def _fake_get(url, **kwargs):
+            called_urls.append(url)
+            if "vndirect" in url:
+                raise _req.exceptions.ConnectTimeout("Connection timed out")
+            return mock_http_resp
+
+        with patch.object(sess, "get", side_effect=_fake_get):
+            df1 = stock_services.DownloadService.download_data_single(dummy_stock, CandleEnum.D1, 0)
+            self.assertFalse(df1.empty)
+            self.assertAlmostEqual(float(df1.iloc[-1]["close"]), 10.2)
+            # Lần 1 gọi VNDirect (ConnectTimeout) -> lập tức fallback sang VPS trong cùng lần thử
+            self.assertEqual(called_urls, [stock_services.API_VNDIRECT_DCHART, stock_services.API_VPS_HIST_DCHART])
+            self.assertTrue(stock_services._is_vndirect_circuit_open())
+
+            # Lần 2 khi Circuit Breaker đang mở -> đi thẳng VPS, KHÔNG gọi VNDirect nữa
+            called_urls.clear()
+            df2 = stock_services.DownloadService.download_data_single(dummy_stock, CandleEnum.H1, 0)
+            self.assertFalse(df2.empty)
+            self.assertEqual(called_urls, [stock_services.API_VPS_HIST_DCHART])
+
+        stock_services._reset_vndirect_circuit_breaker()
+
+        # 5. download_and_imported_data_to_datbase_chart_m1 dùng VPS bulk (2 request thay vì 91 request VNDirect)
+        created_batches = []
+
+        class _FakeStockM1:
+            def __init__(self, **kw):
+                self.__dict__.update(kw)
+
+            class objects:
+                @staticmethod
+                def bulk_create(recs, batch_size=200):
+                    created_batches.append(recs)
+
+        vps_bulk_resp = MagicMock()
+        vps_bulk_resp.status_code = 200
+        vps_bulk_resp.json.return_value = [
+            {"sym": "HSG", "lastPrice": 10.05, "r": 10.0, "openPrice": 10.0, "highPrice": 10.1, "lowPrice": 9.95, "lastVolume": 500},
+            {"sym": "NKG", "lastPrice": 0, "r": 10.2, "openPrice": 0, "highPrice": 0, "lowPrice": 0, "lastVolume": 0},
+        ]
+        s_hsg = SimpleNamespace(id=1, symbol="HSG")
+        s_nkg = SimpleNamespace(id=2, symbol="NKG")
+        with patch.object(stock_services, "StockM1", _FakeStockM1), \
+             patch.object(stock_services.StockService, "get_stocks_for_configuration", return_value=[s_hsg, s_nkg]), \
+             patch.object(sess, "get", return_value=vps_bulk_resp) as mock_bulk_get:
+            cnt = stock_services.StockService.download_and_imported_data_to_datbase_chart_m1()
+            self.assertEqual(cnt, 2)
+            self.assertEqual(mock_bulk_get.call_count, 1)
+            self.assertIn("bgapidatafeed.vps.com.vn/getliststockdata", mock_bulk_get.call_args.args[0])
+            self.assertEqual(len(created_batches), 1)
+            self.assertAlmostEqual(created_batches[0][0].close, 10.05)
+            # NKG chưa có lastPrice -> fallback sang giá tham chiếu r=10.2
+            self.assertAlmostEqual(created_batches[0][1].close, 10.2)
 
     def test_reset_all_user_trading_states_clears_hand_tp_and_scan_lock_isolated(self):
         # User 1 có đủ 3 loại phiên đang chạy: mua tay, bán tay, chốt lãi, scan_lock

@@ -25,8 +25,193 @@ import time
 
 
 _HTTP_THREAD_LOCAL = threading.local()
-# Giới hạn số request W1 (3000 ngày D1) gọi song song tới VNDirect để tránh burst bị WAF F5 bóp băng thông/timeout
+# Giới hạn số request W1 (3000 ngày D1) gọi song song để tránh burst mạnh vào API biểu đồ
 _W1_DOWNLOAD_SEMAPHORE = threading.Semaphore(6)
+
+API_VNDIRECT_DCHART = "https://dchart-api.vndirect.com.vn/dchart/history"
+API_VPS_HIST_DCHART = "https://histdatafeed.vps.com.vn/tradingview/history"
+API_VPS_BULK_STOCK = "https://bgapidatafeed.vps.com.vn/getliststockdata"
+
+_VNDIRECT_CB_COOLDOWN_SEC = 90.0
+_VNDIRECT_CB_THRESHOLD = 2
+_VNDIRECT_CB_REDIS_KEY = "vndirect:dchart:cb_until"
+_vndirect_cb_lock = threading.Lock()
+_vndirect_cb_until = 0.0
+_vndirect_cb_failures = 0
+_vndirect_cb_last_redis_check = 0.0
+
+
+def _get_cb_redis():
+    try:
+        from apps.trading.service.hand_trade_state import _get_redis
+        return _get_redis()
+    except Exception:
+        return None
+
+
+def _is_vndirect_circuit_open() -> bool:
+    """Kiểm tra VNDirect dchart có đang trong thời gian tạm nghỉ (Circuit Breaker 90s) hay không."""
+    global _vndirect_cb_until, _vndirect_cb_last_redis_check
+    now = time.time()
+    if now < _vndirect_cb_until:
+        return True
+    # Đồng bộ trạng thái Circuit Breaker giữa celery-worker-1 và celery-worker-2 qua Redis (mỗi 3s)
+    if now - _vndirect_cb_last_redis_check >= 3.0:
+        with _vndirect_cb_lock:
+            if now - _vndirect_cb_last_redis_check >= 3.0:
+                _vndirect_cb_last_redis_check = now
+                r = _get_cb_redis()
+                if r is not None:
+                    try:
+                        raw = r.get(_VNDIRECT_CB_REDIS_KEY)
+                        if raw:
+                            remote_until = float(raw)
+                            if remote_until > _vndirect_cb_until:
+                                _vndirect_cb_until = remote_until
+                    except Exception:
+                        pass
+    return time.time() < _vndirect_cb_until
+
+
+def _record_vndirect_success() -> None:
+    global _vndirect_cb_failures
+    if _vndirect_cb_failures:
+        with _vndirect_cb_lock:
+            _vndirect_cb_failures = 0
+
+
+def _record_vndirect_failure(reason: str, immediate: bool = False) -> None:
+    """Ghi nhận lỗi kết nối/siết IP từ VNDirect; bật Circuit Breaker 90s để IP VPS hạ nhiệt & chuyển sang VPS."""
+    global _vndirect_cb_until, _vndirect_cb_failures
+    tripped = False
+    until_ts = 0.0
+    with _vndirect_cb_lock:
+        _vndirect_cb_failures += 1
+        now = time.time()
+        if (immediate or _vndirect_cb_failures >= _VNDIRECT_CB_THRESHOLD) and now >= _vndirect_cb_until:
+            until_ts = now + _VNDIRECT_CB_COOLDOWN_SEC
+            _vndirect_cb_until = until_ts
+            _vndirect_cb_failures = 0
+            tripped = True
+    if tripped:
+        print(
+            f"⚠️ VNDirect dchart tạm gián đoạn ({reason}) -> bật Circuit Breaker "
+            f"{int(_VNDIRECT_CB_COOLDOWN_SEC)}s, tự động chuyển sang nguồn dự phòng VPS histdatafeed."
+        )
+        r = _get_cb_redis()
+        if r is not None:
+            try:
+                r.set(_VNDIRECT_CB_REDIS_KEY, f"{until_ts:.3f}", ex=int(_VNDIRECT_CB_COOLDOWN_SEC) + 5)
+            except Exception:
+                pass
+
+
+def _reset_vndirect_circuit_breaker() -> None:
+    global _vndirect_cb_until, _vndirect_cb_failures, _vndirect_cb_last_redis_check
+    with _vndirect_cb_lock:
+        _vndirect_cb_until = 0.0
+        _vndirect_cb_failures = 0
+        _vndirect_cb_last_redis_check = 0.0
+
+
+def _parse_udf_json_response(res):
+    """Kiểm tra và parse phản hồi TradingView UDF JSON (`s='ok'`, `t` không rỗng). Trả về `(json_data, error_str)`."""
+    if res.status_code != 200:
+        return None, f"HTTP {res.status_code}"
+    try:
+        decoded_data = res.content.decode('utf-8')
+        stripped = decoded_data.strip()
+        if not stripped:
+            return None, "empty body"
+        if not (stripped.startswith('{') or stripped.startswith('[')):
+            return None, f"non-json body: {stripped[:80]}"
+        json_data = res.json()
+        if not isinstance(json_data, dict):
+            return None, "payload is not dict"
+        status_val = json_data.get('s')
+        if status_val != 'ok':
+            return None, f"s={status_val}"
+        t_list = json_data.get('t')
+        if not isinstance(t_list, list) or len(t_list) == 0:
+            return None, "empty 't'"
+        return json_data, None
+    except Exception as e:
+        return None, f"parse_error: {type(e).__name__}: {e}"
+
+
+def _fetch_chart_history_json(
+    params: dict,
+    headers: dict,
+    connect_timeout: float = 3.0,
+    read_timeout: float = 4.0,
+    max_retries: int = 3,
+    max_total_time: float = 12.0,
+):
+    """Tải nến lịch sử chuẩn TradingView UDF với cơ chế:
+    - Tách connect_timeout (3s) và read_timeout để phát hiện drop TCP nhanh thay vì treo 10-21s.
+    - Ưu tiên VNDirect khi khỏe mạnh; tự động fallback ngay sang VPS `histdatafeed.vps.com.vn`
+      khi VNDirect bị ConnectTimeout / ConnectionError / 403 / 429 / 5xx hoặc đang trong Circuit Breaker 90s.
+    """
+    http_session = _get_http_session()
+    start_time = time.time()
+    last_error = "unknown"
+
+    for attempt in range(max_retries):
+        elapsed = time.time() - start_time
+        if elapsed >= max_total_time:
+            last_error = f"exceeded max_total_time ({max_total_time}s)"
+            break
+
+        cb_open = _is_vndirect_circuit_open()
+        if cb_open:
+            # Đang làm mát IP với VNDirect -> đi thẳng VPS; chỉ thử lại VNDirect ở lần cuối cùng nếu VPS cũng lỗi
+            sources = [("vps", API_VPS_HIST_DCHART)]
+            if attempt == max_retries - 1:
+                sources.append(("vndirect", API_VNDIRECT_DCHART))
+        else:
+            sources = [("vndirect", API_VNDIRECT_DCHART), ("vps", API_VPS_HIST_DCHART)]
+
+        for src_name, url in sources:
+            remaining = max_total_time - (time.time() - start_time)
+            if remaining <= 0.2:
+                last_error = f"exceeded max_total_time ({max_total_time}s)"
+                break
+
+            c_to = min(float(connect_timeout), remaining)
+            r_to = min(float(read_timeout), remaining)
+            try:
+                res = http_session.get(url, params=params, headers=headers, timeout=(c_to, r_to))
+                json_data, parse_err = _parse_udf_json_response(res)
+                if json_data is not None:
+                    if src_name == "vndirect":
+                        _record_vndirect_success()
+                    return json_data, src_name, None
+
+                last_error = f"{src_name}:{parse_err}"
+                if src_name == "vndirect" and res.status_code in (403, 429, 500, 502, 503, 504):
+                    _record_vndirect_failure(parse_err, immediate=res.status_code in (403, 429))
+                # Nếu dữ liệu báo no_data từ nguồn chính vẫn cho fallback sang nguồn phụ kiểm tra tiếp
+            except requests.exceptions.ConnectTimeout as e:
+                last_error = f"{src_name}:ConnectTimeout"
+                if src_name == "vndirect":
+                    _record_vndirect_failure("ConnectTimeout", immediate=True)
+            except requests.exceptions.ConnectionError as e:
+                last_error = f"{src_name}:ConnectionError: {e}"
+                if src_name == "vndirect":
+                    _record_vndirect_failure("ConnectionError", immediate=True)
+            except requests.exceptions.Timeout as e:
+                last_error = f"{src_name}:ReadTimeout"
+                if src_name == "vndirect":
+                    _record_vndirect_failure("ReadTimeout", immediate=False)
+            except requests.exceptions.RequestException as e:
+                last_error = f"{src_name}:{type(e).__name__}: {e}"
+                if src_name == "vndirect":
+                    _record_vndirect_failure(type(e).__name__, immediate=False)
+
+        if attempt < max_retries - 1 and (time.time() - start_time) < max_total_time:
+            time.sleep(0.5)
+
+    return None, None, last_error
 
 
 def _build_pooled_session(pool_size: int = 10) -> requests.Session:
@@ -164,24 +349,16 @@ class DownloadService:
     @staticmethod
     def download_data_weekly(stock, download_status, max_retries: int = 3, timeout_per_request: int = 10):       
         """
-        Download data weekly với retry mechanism và timeout tổng cộng không quá 20s.
-        Lưu ý: W1 cần fetch ~3000 ngày D1 nên timeout cần lớn hơn D1/H1.
-        
-        Args:
-            stock: Stock object
-            download_status: Trạng thái download
-            max_retries: Số lần thử lại (default: 3)
-            timeout_per_request: Timeout cho mỗi request (default: 10s, lớn hơn D1 vì fetch nhiều nến hơn)
+        Download data weekly với retry, connect_timeout=3s, read_timeout=10s và tự động fallback sang VPS histdatafeed
+        nếu VNDirect bị ConnectTimeout/rate-limit.
         """
-        API_VNDIRECT = "https://dchart-api.vndirect.com.vn/dchart/history"
-
         HEADERS = {
             'content-type': 'application/x-www-form-urlencoded',
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
         }
 
         current_timestamp = datetime.now().timestamp()
-        max_total_time = 20  # 20s: đủ cho fetch ~3000 ngày D1 (~2050 nến) qua mạng bình thường
+        max_total_time = 20  # 20s: đủ cho fetch ~3000 ngày D1 (~2050 nến) kèm fallback VPS
 
         # Lấy khoảng thời gian cần tải (vẫn dùng hàm này từ DownloadService)
         time_to_download, _ = DownloadService._convert_chart_type_to_data(
@@ -196,114 +373,62 @@ class DownloadService:
             "to": int(current_timestamp),
         }
 
-        last_error = "unknown"
         with _W1_DOWNLOAD_SEMAPHORE:
             start_time = time.time()
-            http_session = _get_http_session()
-            for attempt in range(max_retries):
-                # Kiểm tra tổng thời gian đã chạy
-                elapsed_time = time.time() - start_time
-                if elapsed_time >= max_total_time:
-                    last_error = f"exceeded max_total_time ({max_total_time}s)"
-                    break
-
+            json_data, src_name, last_error = _fetch_chart_history_json(
+                params=params,
+                headers=HEADERS,
+                connect_timeout=3.0,
+                read_timeout=float(timeout_per_request),
+                max_retries=max_retries,
+                max_total_time=float(max_total_time),
+            )
+            if json_data is not None:
                 try:
-                    remaining_time = max_total_time - elapsed_time
-                    current_timeout = min(timeout_per_request, remaining_time)
+                    json_data.pop('s', None)
 
-                    if current_timeout <= 0:
-                        last_error = "timeout budget exhausted"
-                        break
+                    # Tạo DataFrame ban đầu, đảm bảo chuyển đổi đúng timestamp (giờ địa phương)
+                    df = pd.DataFrame({
+                        'time': pd.to_datetime(json_data['t'], unit='s', utc=True).tz_convert('Asia/Ho_Chi_Minh').tz_localize(None),
+                        'open': json_data['o'],
+                        'high': json_data['h'],
+                        'low': json_data['l'],
+                        'close': json_data['c'],
+                        'volume': json_data['v'],
+                    })
 
-                    res = http_session.get(API_VNDIRECT, params=params, headers=HEADERS, timeout=current_timeout)
+                    # Đặt time làm index để gộp theo tuần
+                    df.set_index('time', inplace=True)
 
-                    if res.status_code == 200:
-                        try:
-                            json_data = res.json()
-                            status_val = json_data.get('s')
-                            if status_val != 'ok' or not isinstance(json_data.get('t'), list) or len(json_data['t']) == 0:
-                                last_error = f"invalid payload s={status_val}"
-                                if attempt < max_retries - 1:
-                                    time.sleep(1)
-                                    continue
-                                break
-                            json_data.pop('s', None)
+                    # Loại bỏ dữ liệu cuối tuần (Thứ 7=5, CN=6) nếu có
+                    df = df[df.index.dayofweek < 5]
 
-                            # Tạo DataFrame ban đầu, đảm bảo chuyển đổi đúng timestamp (giờ địa phương)
-                            df = pd.DataFrame({
-                                'time': pd.to_datetime(json_data['t'], unit='s', utc=True).tz_convert('Asia/Ho_Chi_Minh').tz_localize(None),
-                                'open': json_data['o'],
-                                'high': json_data['h'],
-                                'low': json_data['l'],
-                                'close': json_data['c'],
-                                'volume': json_data['v'],
-                            })
+                    # Tính Thứ 2 đầu tuần (W-SUN period bắt đầu từ Thứ 2 và kết thúc vào Chủ Nhật)
+                    df['week_start'] = df.index.to_period('W-SUN').start_time
 
-                            # Đặt time làm index để gộp theo tuần
-                            df.set_index('time', inplace=True)
+                    # Gộp theo tuần và aggregate
+                    weekly_df = df.groupby('week_start').agg({
+                        'open': 'first',
+                        'high': 'max',
+                        'low': 'min',
+                        'close': 'last',
+                        'volume': 'sum'
+                    })
 
-                            # ── Loại bỏ dữ liệu cuối tuần (Thứ 7=5, CN=6) nếu có ──
-                            # Một số trường hợp API trả về candle stub cho Sat/Sun,
-                            # làm lệch close của tuần hiện tại.
-                            df = df[df.index.dayofweek < 5]
+                    # Sắp xếp và loại bỏ trùng lặp
+                    weekly_df = weekly_df.sort_index()
+                    weekly_df = weekly_df[~weekly_df.index.duplicated(keep='last')]
 
-                            # Tính Thứ 2 đầu tuần (W-SUN period bắt đầu từ Thứ 2 và kết thúc vào Chủ Nhật)
-                            # Đảm bảo Monday belongs to Monday, Sunday belongs to Previous Monday
-                            df['week_start'] = df.index.to_period('W-SUN').start_time
+                    # Reset index và chuyển time về timestamp giây theo đúng timezone
+                    weekly_df = weekly_df.reset_index()
+                    weekly_df.rename(columns={'week_start': 'time'}, inplace=True)
+                    weekly_df['time'] = weekly_df['time'].dt.tz_localize('Asia/Ho_Chi_Minh').astype('int64') // 10**9
 
-                            # Gộp theo tuần và aggregate
-                            weekly_df = df.groupby('week_start').agg({
-                                'open': 'first',
-                                'high': 'max',
-                                'low': 'min',
-                                'close': 'last',
-                                'volume': 'sum'
-                            })
-
-                            # Sắp xếp và loại bỏ trùng lặp
-                            weekly_df = weekly_df.sort_index()
-                            weekly_df = weekly_df[~weekly_df.index.duplicated(keep='last')]
-
-                            # Reset index và chuyển time về timestamp giây theo đúng timezone
-                            weekly_df = weekly_df.reset_index()
-                            weekly_df.rename(columns={'week_start': 'time'}, inplace=True)
-                            weekly_df['time'] = weekly_df['time'].dt.tz_localize('Asia/Ho_Chi_Minh').astype('int64') // 10**9
-
-                            # Đổi tên cột giống format cũ
-                            weekly_df.rename(columns={
-                                'time': 'time',
-                                'open': 'open',
-                                'high': 'high',
-                                'low': 'low',
-                                'close': 'close',
-                                'volume': 'volume'
-                            }, inplace=True)
-
-                            # Thêm id stock
-                            weekly_df['id'] = stock.id
-
-                            return weekly_df
-
-                        except Exception as e:
-                            last_error = f"parse_error: {type(e).__name__}: {e}"
-                            if attempt < max_retries - 1:
-                                time.sleep(1)
-                                continue
-                            break
-
-                    else:
-                        last_error = f"HTTP {res.status_code}"
-                        if attempt < max_retries - 1:
-                            time.sleep(1)
-                            continue
-                        break
-
-                except requests.exceptions.RequestException as e:
-                    last_error = f"{type(e).__name__}: {e}"
-                    if attempt < max_retries - 1:
-                        time.sleep(1)
-                        continue
-                    break
+                    # Thêm id stock
+                    weekly_df['id'] = stock.id
+                    return weekly_df
+                except Exception as e:
+                    last_error = f"weekly_agg_error({src_name}): {type(e).__name__}: {e}"
 
             print(f"❌ Failed to download weekly {stock.symbol} after {max_retries} attempts in {time.time() - start_time:.2f}s (reason: {last_error})")
         return pd.DataFrame()
@@ -312,11 +437,7 @@ class DownloadService:
     @staticmethod
     def download_data(stocks, chart_type, download_status):
         from datetime import datetime
-        import json
-        import requests
         import time
-
-        API_VNDIRECT = "https://dchart-api.vndirect.com.vn/dchart/history"
 
         HEADERS = {
             'content-type': 'application/x-www-form-urlencoded',
@@ -328,12 +449,13 @@ class DownloadService:
         time_to_download, resolution = DownloadService._convert_chart_type_to_data(
             chart_type=chart_type, download_status=download_status)
 
-        http_session = _get_http_session()
+        key_mapping = {'t': 'time', 'c': 'close',
+                       'o': 'open', 'l': 'low', 'h': 'high', 'v': 'volume'}
         data_download = []
 
         for idx, stock in enumerate(stocks):
             if idx > 0:
-                # Giãn nhẹ 0.03s giữa các mã để tránh burst request liên tiếp vào WAF VNDirect
+                # Giãn nhẹ 0.03s giữa các mã để tránh burst request liên tiếp
                 time.sleep(0.03)
 
             params = {
@@ -343,87 +465,48 @@ class DownloadService:
                 "to": int(current_timestamp),
             }
 
+            json_data, _, err = _fetch_chart_history_json(
+                params=params,
+                headers=HEADERS,
+                connect_timeout=3.0,
+                read_timeout=5.0,
+                max_retries=2,
+                max_total_time=10.0,
+            )
+            if json_data is None:
+                print(f"Connection error when downloading {stock.symbol}: {err}")
+                continue
+
             try:
-                res = http_session.get(API_VNDIRECT, params=params, headers=HEADERS, timeout=5)
-            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout, requests.exceptions.RequestException) as e:
-                print(f"Connection error when downloading {stock.symbol}: {e}")
+                json_data.pop('s', None)
+                n_rows = len(json_data['t'])
+                renamed_data = [
+                    {key_mapping.get(key, key): value[i] for key, value in json_data.items() if isinstance(value, list) and len(value) == n_rows}
+                    for i in range(n_rows)
+                ]
+                for item in renamed_data:
+                    item['id'] = stock.id
+                data_download.extend(renamed_data)
+            except Exception as e:
+                print(f"Error xử lý dữ liệu cho {stock.symbol}: {e}")
                 continue
 
-            if res.status_code == 200:
-                try:
-                    data = res.content
-                    decoded_data = data.decode('utf-8')
-                    
-                    # Kiểm tra response rỗng
-                    if not decoded_data.strip():
-                        print(f"Empty response for {stock.symbol}")
-                        continue
-                    
-                    # Kiểm tra response có phải JSON hợp lệ không (basic check)
-                    stripped_data = decoded_data.strip()
-                    if not (stripped_data.startswith('{') or stripped_data.startswith('[')):
-                        print(f"Response không phải JSON format cho {stock.symbol}. Response preview: {decoded_data[:200]}")
-                        continue
-                    
-                    # Parse JSON
-                    json_data = json.loads(decoded_data)
-                    
-                    # Kiểm tra key 's' có tồn tại không
-                    if 's' not in json_data:
-                        print(f"Response thiếu key 's' cho {stock.symbol}")
-                        continue
-                    
-                    json_data.pop('s')
-
-                    key_mapping = {'t': 'time', 'c': 'close',
-                                   'o': 'open', 'l': 'low', 'h': 'high', 'v': 'volume'}
-
-                    # Kiểm tra key 't' có tồn tại và là list không
-                    if 't' not in json_data or not isinstance(json_data['t'], list):
-                        print(f"Response không có key 't' hoặc 't' không phải list cho {stock.symbol}")
-                        continue
-
-                    renamed_data = [{key_mapping.get(key, key): value[i] for key, value in json_data.items(
-                    )} for i in range(len(json_data['t']))]
-
-                    for item in renamed_data:
-                        item['id'] = stock.id
-
-                    data_download = data_download + renamed_data
-
-                except json.JSONDecodeError as e:
-                    print(f"Error parse JSON cho {stock.symbol} khi status là 200: {e}")
-                    print(f"Response preview (200 chars): {decoded_data[:200]}")
-                    continue
-                except KeyError as e:
-                    print(f"Error thiếu key trong JSON cho {stock.symbol}: {e}")
-                    continue
-                except (ValueError, TypeError) as e:
-                    print(f"Error xử lý dữ liệu cho {stock.symbol} khi status là 200: {e}")
-                    continue
-
-            else:
-                print(f"Error down d1,m5,... khi status là 200: {res.status_code}")
-                continue
         return data_download
 
     @staticmethod
     def download_data_single(stock, chart_type, download_status, max_retries: int = 3, timeout_per_request: int = None):
         """
-        Download data single với retry mechanism:
-        - W1: dùng timeout_per_request mặc định 10s (tổng <= 20s) vì tải ~3000 ngày D1.
-        - D1/H1/M15/M5/M1: dùng timeout_per_request mặc định 4s (tổng <= 12s).
+        Download data single với retry mechanism, tách connect_timeout=3s và tự động fallback sang VPS histdatafeed:
+        - W1: read_timeout mặc định 10s (tổng <= 20s) vì tải ~3000 ngày D1.
+        - D1/H1/M15/M5/M1: read_timeout mặc định 4s (tổng <= 12s).
         """
         from datetime import datetime
-        import json
-        import requests
         import time
         import pandas as pd
 
-        API_VNDIRECT = "https://dchart-api.vndirect.com.vn/dchart/history"
         HEADERS = {
-         'content-type': 'application/x-www-form-urlencoded',
-         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+            'content-type': 'application/x-www-form-urlencoded',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
         }
 
         if chart_type == CandleEnum.W1:
@@ -446,105 +529,30 @@ class DownloadService:
             "to": int(current_timestamp),
         }
 
-        http_session = _get_http_session()
-        last_error = "unknown"
-        for attempt in range(max_retries):
-            # Kiểm tra tổng thời gian đã chạy
-            elapsed_time = time.time() - start_time
-            if elapsed_time >= max_total_time:
-                last_error = f"exceeded max_total_time ({max_total_time}s)"
-                break
-
+        json_data, src_name, last_error = _fetch_chart_history_json(
+            params=params,
+            headers=HEADERS,
+            connect_timeout=3.0,
+            read_timeout=float(req_timeout),
+            max_retries=max_retries,
+            max_total_time=float(max_total_time),
+        )
+        if json_data is not None:
             try:
-                remaining_time = max_total_time - elapsed_time
-                current_timeout = min(req_timeout, remaining_time)
-
-                if current_timeout <= 0:
-                    last_error = "timeout budget exhausted"
-                    break
-
-                res = http_session.get(API_VNDIRECT, params=params, headers=HEADERS, timeout=current_timeout)
-
-                if res.status_code == 200:
-                    try:
-                        data = res.content
-                        decoded_data = data.decode('utf-8')
-
-                        # Kiểm tra response rỗng
-                        if not decoded_data.strip():
-                            last_error = "empty body"
-                            if attempt < max_retries - 1:
-                                time.sleep(1)
-                                continue
-                            break
-
-                        # Kiểm tra response có phải JSON hợp lệ không (basic check)
-                        stripped_data = decoded_data.strip()
-                        if not (stripped_data.startswith('{') or stripped_data.startswith('[')):
-                            last_error = f"non-json body: {stripped_data[:80]}"
-                            if attempt < max_retries - 1:
-                                time.sleep(1)
-                                continue
-                            break
-
-                        # Parse JSON
-                        json_data = json.loads(decoded_data)
-
-                        # Kiểm tra key 's' có tồn tại không
-                        if 's' not in json_data:
-                            last_error = "missing key 's'"
-                            if attempt < max_retries - 1:
-                                time.sleep(1)
-                                continue
-                            break
-
-                        status_val = json_data.pop('s')
-
-                        key_mapping = {'t': 'time', 'c': 'close',
-                                    'o': 'open', 'l': 'low', 'h': 'high', 'v': 'volume'}
-
-                        # Kiểm tra key 't' có tồn tại và là list không
-                        if 't' not in json_data or not isinstance(json_data['t'], list):
-                            last_error = f"missing 't' (s={status_val})"
-                            if attempt < max_retries - 1:
-                                time.sleep(1)
-                                continue
-                            break
-
-                        n_rows = len(json_data['t'])
-                        if n_rows == 0:
-                            last_error = f"0 rows (s={status_val})"
-                            break
-
-                        df_cols = {
-                            key_mapping.get(key, key): value
-                            for key, value in json_data.items()
-                            if isinstance(value, list) and len(value) == n_rows
-                        }
-                        df_out = pd.DataFrame(df_cols)
-                        df_out['id'] = stock.id
-                        return df_out
-
-                    except (json.JSONDecodeError, KeyError, ValueError, TypeError) as e:
-                        last_error = f"{type(e).__name__}: {e}"
-                        if attempt < max_retries - 1:
-                            time.sleep(1)
-                            continue
-                        break
-
-                else:
-                    last_error = f"HTTP {res.status_code}"
-                    if attempt < max_retries - 1:
-                        time.sleep(1)
-                        continue
-                    break
-
-            except requests.exceptions.RequestException as e:
-                last_error = f"{type(e).__name__}: {e}"
-                if attempt < max_retries - 1:
-                    time.sleep(1)
-                    continue
-                break
+                json_data.pop('s', None)
+                key_mapping = {'t': 'time', 'c': 'close',
+                               'o': 'open', 'l': 'low', 'h': 'high', 'v': 'volume'}
+                n_rows = len(json_data['t'])
+                df_cols = {
+                    key_mapping.get(key, key): value
+                    for key, value in json_data.items()
+                    if isinstance(value, list) and len(value) == n_rows
+                }
+                df_out = pd.DataFrame(df_cols)
+                df_out['id'] = stock.id
+                return df_out
+            except Exception as e:
+                last_error = f"df_build_error({src_name}): {type(e).__name__}: {e}"
 
         print(f"❌ Failed to download {stock.symbol} {chart_type} after {max_retries} attempts in {time.time() - start_time:.2f}s (reason: {last_error})")
         return pd.DataFrame()
@@ -813,14 +821,83 @@ class StockService:
 
     @staticmethod
     def download_and_imported_data_to_datbase_chart_m1():
-        stocks = StockService.get_stocks_for_configuration()
+        """Cập nhật giá M1 mới nhất bằng VPS bulk (`getliststockdata`, chỉ 2 HTTP request ~0.3s, 0 request VNDirect).
+        Chỉ fallback sang `DownloadService.download_data` nếu VPS bulk trả về rỗng.
+        """
+        stocks = list(StockService.get_stocks_for_configuration())
+        if not stocks:
+            return 0
 
+        stock_by_sym = {
+            str(s.symbol).strip().upper(): s
+            for s in stocks
+            if getattr(s, 'symbol', None)
+        }
+        all_syms = list(stock_by_sym.keys())
+        headers = {
+            'content-type': 'application/x-www-form-urlencoded',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+        }
+        http_session = _get_http_session()
+        now_ts = int(time.time())
+        records = []
+
+        def _to_float(val):
+            try:
+                return float(val) if val not in (None, '') else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+
+        for i in range(0, len(all_syms), 50):
+            batch = all_syms[i:i + 50]
+            url = f"{API_VPS_BULK_STOCK}/{','.join(batch)}"
+            try:
+                resp = http_session.get(url, headers=headers, timeout=(3.0, 5.0))
+                if resp.status_code != 200:
+                    continue
+                items = resp.json()
+                if not isinstance(items, list):
+                    continue
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    sym = str(item.get('sym') or '').strip().upper()
+                    stock_obj = stock_by_sym.get(sym)
+                    if not stock_obj:
+                        continue
+                    close_p = _to_float(item.get('lastPrice'))
+                    if close_p <= 0:
+                        close_p = _to_float(item.get('r'))
+                    if close_p <= 0:
+                        continue
+                    open_p = _to_float(item.get('openPrice')) or close_p
+                    high_p = _to_float(item.get('highPrice')) or close_p
+                    low_p = _to_float(item.get('lowPrice')) or close_p
+                    vol = max(0.0, _to_float(item.get('lastVolume')))
+                    records.append(StockM1(
+                        time=now_ts,
+                        stock=stock_obj,
+                        close=close_p,
+                        open=open_p,
+                        low=low_p,
+                        high=high_p,
+                        volume=vol,
+                    ))
+            except Exception as e:
+                print(f"Warning: VPS bulk M1 batch {i // 50 + 1} lỗi: {e}")
+
+        if records:
+            StockM1.objects.bulk_create(records, batch_size=200)
+            return len(records)
+
+        # Fallback an toàn nếu VPS bulk tạm lỗi
         stocks_download = DownloadService.download_data(
             stocks=stocks, chart_type=CandleEnum.M1, download_status=DownloadStatusEnum.EXIST.value)
 
         for stock_data in stocks_download:
             _ = StockService.update_or_create_stock(
                 StockModel=StockM1, data=stock_data)
+        return len(stocks_download)
 
     @staticmethod
     def download_imported_new_data_to_database_chart(stock_ids):
