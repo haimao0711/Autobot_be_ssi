@@ -488,15 +488,15 @@ class ResetBotView(APIView):
             url = api.TRADING_URL
 
             # 1. Hủy tất cả các lệnh đang đặt (tương tự startup)
-            cancel_all_orders(user, account_name, account_num, '', url, session_id, '', 'All')
+            cancel_ok = cancel_all_orders(user, account_name, account_num, 'reset_bot', url, session_id, '', 'All')
 
-            # 2. Reset trạng thái is_trading, is_buy_hand, is_sell_hand (tương tự startup)
-            # Hàm này thực hiện update cho cả Overview và Trading configuration
+            # 2. Reset toàn bộ trạng thái DB (is_trading, is_buy_hand, is_sell_hand) và Redis (hand_session, take_profit_active, scan_lock)
             ConfigurationOverviewServices.restart_request_trade_overview(user)
 
             return Response({
                 "data": {
-                    "message": "Reset bot successfully"
+                    "message": "Reset bot successfully" if cancel_ok else "Reset bot completed, but canceling pending SSI orders failed",
+                    "orders_cancelled": bool(cancel_ok),
                 }
             }, status=status.HTTP_200_OK)
             

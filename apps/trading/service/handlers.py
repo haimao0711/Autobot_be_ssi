@@ -29,6 +29,7 @@ from apps.trading.service.hand_trade_state import (
     has_active_hand_trade_session,
     has_active_take_profit_session,
     is_hand_trade_session_active,
+    is_take_profit_session_active,
     release_trading_scan_lock,
     should_cleanup_hand_trade_session,
     start_take_profit_session,
@@ -3521,7 +3522,11 @@ def process_trading(
                 is_exceeded_sell_time = False
                 tp_stop_reason = None
                 while datetime.now() < end_time:
-                    # Kiểm tra nếu người dùng bật chặn bán hoặc kích hoạt mua/bán tay trong lúc đang chờ chốt lãi
+                    # Kiểm tra nếu bot vừa được Reset/Restart hoặc người dùng kích hoạt mua/bán tay trong lúc đang chờ chốt lãi
+                    if take_profit_session_token and not is_take_profit_session_active(user.id, symbol, expected_token=take_profit_session_token):
+                        logger.info(f'Dừng theo dõi chốt lời theo chart cho {symbol} do bot đã được reset/dừng phiên.')
+                        tp_stop_reason = f'Đã dừng theo dõi chốt lời cho {symbol} do bot được reset.'
+                        break
                     if _is_manual_trade_active(user, symbol):
                         logger.info(f'Dừng theo dõi chốt lời theo chart cho {symbol} do phát sinh yêu cầu mua/bán tay.')
                         tp_stop_reason = f'Đã dừng theo dõi chốt lời cho {symbol} do phát sinh yêu cầu mua/bán tay.'

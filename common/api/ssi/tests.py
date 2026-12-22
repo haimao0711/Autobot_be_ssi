@@ -1106,3 +1106,49 @@ class HandTradeStateTest(TestCase):
             res = stock_services.DownloadService.download_data_single(dummy_stock, CandleEnum.W1, 0)
             self.assertEqual(res, "OK")
             mock_w1.assert_called_once_with(dummy_stock, 0, 3, 10)
+
+    def test_reset_all_user_trading_states_clears_hand_tp_and_scan_lock_isolated(self):
+        # User 1 có đủ 3 loại phiên đang chạy: mua tay, bán tay, chốt lãi, scan_lock
+        tok_b = self.state.start_hand_trade_session(1, "CEO", "B")
+        tok_s = self.state.start_hand_trade_session(1, "PDR", "S")
+        tok_tp = self.state.start_take_profit_session(1, "VNM")
+        tok_scan = self.state.acquire_trading_scan_lock(1)
+
+        # User 2 cũng có phiên đang chạy -> không được bị ảnh hưởng khi reset user 1
+        tok_u2 = self.state.start_hand_trade_session(2, "CEO", "B")
+        tok_u2_tp = self.state.start_take_profit_session(2, "VNM")
+        tok_u2_scan = self.state.acquire_trading_scan_lock(2)
+
+        self.assertTrue(self.state.is_hand_trade_session_active(1, "CEO", "B", tok_b))
+        self.assertTrue(self.state.is_take_profit_session_active(1, "VNM", tok_tp))
+        self.assertTrue(self.state.is_trading_scan_locked(1))
+
+        summary = self.state.reset_all_user_trading_states(1, symbols=["CEO", "PDR", "VNM"])
+        self.assertGreaterEqual(summary["stopped_hand_sessions"], 2)
+        self.assertTrue(summary["cleared_scan_lock"])
+
+        # User 1: mọi luồng đang chạy nhận tín hiệu dừng ngay và sạch danh sách hoạt động
+        self.assertFalse(self.state.is_hand_trade_session_active(1, "CEO", "B", tok_b))
+        self.assertFalse(self.state.is_hand_trade_session_active(1, "PDR", "S", tok_s))
+        self.assertFalse(self.state.is_take_profit_session_active(1, "VNM", tok_tp))
+        self.assertFalse(self.state.has_active_hand_trade_session(1, "CEO"))
+        self.assertFalse(self.state.has_active_take_profit_session(1, "VNM"))
+        self.assertFalse(self.state.is_trading_scan_locked(1))
+        self.assertEqual(self.state.get_active_session_symbols(1, ["CEO", "PDR", "VNM"]), set())
+
+        # User 2: vẫn giữ nguyên toàn bộ phiên
+        self.assertTrue(self.state.is_hand_trade_session_active(2, "CEO", "B", tok_u2))
+        self.assertTrue(self.state.is_take_profit_session_active(2, "VNM", tok_u2_tp))
+        self.assertTrue(self.state.is_trading_scan_locked(2))
+        self.state.release_trading_scan_lock(2, tok_u2_scan)
+
+    def test_read_key_trusts_healthy_redis_none_over_stale_local_cache(self):
+        # Giả lập worker lưu token vào _local_sessions, sau đó container khác xóa key trong Redis
+        tok_tp = self.state.start_take_profit_session(5, "FPT")
+        fake_redis = MagicMock()
+        fake_redis.get.return_value = None
+        fake_redis.mget.return_value = [None, None, None]
+
+        with patch.object(self.state, "_get_redis", return_value=fake_redis):
+            self.assertFalse(self.state.is_take_profit_session_active(5, "FPT", tok_tp))
+            self.assertEqual(self.state.get_active_session_symbols(5, ["FPT"]), set())

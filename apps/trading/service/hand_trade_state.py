@@ -67,8 +67,11 @@ def _read_key(key: str):
     if r is not None:
         try:
             val = r.get(key)
-            if val is not None:
-                return val
+            if val is None:
+                # Redis khỏe mạnh xác nhận key không tồn tại -> dọn bản cache cũ trong RAM (nếu có)
+                with _local_lock:
+                    _local_sessions.pop(key, None)
+            return val
         except Exception:
             _redis_unavailable_until = time.time() + 30.0
 
@@ -207,6 +210,84 @@ def has_active_take_profit_session(user_id, symbol: str) -> bool:
     return bool(_read_key(_take_profit_key(user_id, symbol)))
 
 
+def is_take_profit_session_active(user_id, symbol: str, expected_token: str = None) -> bool:
+    """Kiểm tra phiên theo dõi chốt lãi hiện tại còn hợp lệ hay đã bị reset/ghi đè."""
+    if not symbol or not expected_token:
+        return False
+    current = _read_key(_take_profit_key(user_id, symbol))
+    return current == expected_token
+
+
+def reset_all_user_trading_states(user_id, symbols=None) -> dict:
+    """Dọn sạch toàn bộ trạng thái phiên giao dịch trên Redis (và RAM fallback) cho `user_id` khi Reset/Restart bot:
+    1. Đánh dấu STOPPED cho mọi phiên mua/bán tay đang chạy (`trading:hand_session:B/S:<uid>:*`) để luồng worker dừng ngay.
+    2. Xóa mọi phiên theo dõi chốt lãi (`trading:take_profit_active:<uid>:*`) để vòng chờ chốt lãi dừng & không dính danh sách hoạt động.
+    3. Xóa khóa chống chồng lượt quét (`trading:scan_lock:<uid>`) để lượt quét mới chạy được ngay lập tức.
+    """
+    global _redis_unavailable_until
+    clean_syms = list(dict.fromkeys(str(s).strip().upper() for s in (symbols or []) if s))
+    hand_keys_to_stop = set()
+    tp_keys_to_delete = set()
+    scan_key = _scan_lock_key(user_id)
+
+    for sym in clean_syms:
+        tp_keys_to_delete.add(_take_profit_key(user_id, sym))
+
+    r = _get_redis()
+    if r is not None:
+        try:
+            for k in r.scan_iter(match=f"trading:hand_session:*:{user_id}:*"):
+                hand_keys_to_stop.add(k)
+            for k in r.scan_iter(match=f"trading:take_profit_active:{user_id}:*"):
+                tp_keys_to_delete.add(k)
+
+            # Kiểm tra thêm các mã truyền vào (phòng trường hợp cần đánh dấu dừng tường minh)
+            if clean_syms:
+                sym_hand_keys = []
+                for sym in clean_syms:
+                    sym_hand_keys.append(_session_key(user_id, sym, "B"))
+                    sym_hand_keys.append(_session_key(user_id, sym, "S"))
+                vals = r.mget(sym_hand_keys)
+                for k, v in zip(sym_hand_keys, vals):
+                    if v and v != STOPPED_SENTINEL:
+                        hand_keys_to_stop.add(k)
+
+            pipe = r.pipeline()
+            for k in hand_keys_to_stop:
+                pipe.set(k, STOPPED_SENTINEL, ex=HAND_SESSION_TTL_SECONDS)
+            keys_to_del = list(tp_keys_to_delete) + [scan_key]
+            if keys_to_del:
+                pipe.delete(*keys_to_del)
+            pipe.execute()
+        except Exception as e:
+            logger.warning("reset_all_user_trading_states Redis lỗi cho user %s: %s", user_id, e)
+            _redis_unavailable_until = time.time() + 30.0
+
+    # Đồng bộ luôn bộ nhớ cục bộ _local_sessions
+    now = time.time()
+    hand_prefix_b = f"trading:hand_session:B:{user_id}:"
+    hand_prefix_s = f"trading:hand_session:S:{user_id}:"
+    tp_prefix = f"trading:take_profit_active:{user_id}:"
+    with _local_lock:
+        for k, entry in list(_local_sessions.items()):
+            if k.startswith(hand_prefix_b) or k.startswith(hand_prefix_s):
+                if entry and entry[1] != STOPPED_SENTINEL:
+                    hand_keys_to_stop.add(k)
+            elif k.startswith(tp_prefix):
+                tp_keys_to_delete.add(k)
+        for k in hand_keys_to_stop:
+            _local_sessions[k] = (now + HAND_SESSION_TTL_SECONDS, STOPPED_SENTINEL)
+        for k in tp_keys_to_delete:
+            _local_sessions.pop(k, None)
+        _local_sessions.pop(scan_key, None)
+
+    return {
+        "stopped_hand_sessions": len(hand_keys_to_stop),
+        "cleared_take_profit_sessions": len(tp_keys_to_delete),
+        "cleared_scan_lock": True,
+    }
+
+
 def get_active_session_symbols(user_id, symbols) -> set:
     """Lấy tập hợp các mã (UPPER) đang có phiên mua tay, bán tay hoặc chốt lãi chỉ bằng 1 lệnh Redis MGET.
 
@@ -237,14 +318,15 @@ def get_active_session_symbols(user_id, symbols) -> set:
             values = None
 
     active = set()
-    now = time.time()
     if values is not None and len(values) == len(keys):
         for (sym, is_hand), val in zip(key_meta, values):
             if val is not None:
                 if (not is_hand and bool(val)) or (is_hand and val != STOPPED_SENTINEL):
                     active.add(sym)
+        return active
 
-    # Fallback kiểm tra thêm _local_sessions cho trường hợp Redis tạm gián đoạn
+    # Fallback kiểm tra _local_sessions chỉ khi Redis không khả dụng
+    now = time.time()
     with _local_lock:
         for key, (sym, is_hand) in zip(keys, key_meta):
             if sym in active:

@@ -565,16 +565,24 @@ class ConfigurationOverviewServices:
 
         return {}  # Không có bản ghi nào để cập nhật
     def restart_request_trade_overview(user):
-        # Trả lại trạng thái ban đầu của mua bán tay và is_trading của cấu hình
+        # Trả lại trạng thái ban đầu của mua bán tay, is_trading trong DB và dọn sạch phiên trên Redis
         overview_type = ConfigurationTypeServices.get_overview()
         trading_type = ConfigurationTypeServices.get_trading()
         # Lọc danh sách các bản ghi cần cập nhật
         overviews = Configuration.objects.filter(user=user, config_type=overview_type.id)
         tradings = Configuration.objects.filter(user=user, config_type=trading_type.id)
+        user_symbols = list(
+            overviews.select_related('stock').values_list('stock__name', flat=True).distinct()
+        )
         if overviews.exists():
             overviews.update(is_buy_hand=False, is_sell_hand=False)
         if tradings.exists():
             tradings.update(is_trading=False)
+        try:
+            from apps.trading.service.hand_trade_state import reset_all_user_trading_states
+            reset_all_user_trading_states(user.id, symbols=user_symbols)
+        except Exception as e:
+            logger.warning(f"restart_request_trade_overview: lỗi dọn trạng thái Redis cho user {user.id}: {e}")
         ConfigurationOverviewServices.invalidate_user_config_cache(user.id)
         return {}  # Không có bản ghi nào để cập nhật
 
